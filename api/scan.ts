@@ -1,5 +1,3 @@
-mport type { VercelRequest, VercelResponse } from '@vercel/node'
-
 export interface SkyCandidate {
   id: string
   archive: 'ZTF / ALeRCE' | 'NASA JPL Scout'
@@ -41,8 +39,6 @@ async function fetchZtfAlerts(limit = 18): Promise<SkyCandidate[]> {
         classrf?: string
         pclassrf?: number
         lastmjd?: number
-        g_r_max?: number | null
-        corrected?: boolean
       }>
     }
 
@@ -108,8 +104,6 @@ async function fetchNasaNeoScout(limit = 10): Promise<SkyCandidate[]> {
         lastRun?: string
         neoScore?: number
         phaScore?: number
-        caDist?: string
-        unc?: string
       }>
     }
 
@@ -150,8 +144,8 @@ async function fetchNasaNeoScout(limit = 10): Promise<SkyCandidate[]> {
   }
 }
 
-export default async function handler(req: VercelRequest, res: VercelResponse) {
-  const mode = String(req.query.mode || 'all')
+export default async function handler(req: any, res: any) {
+  const mode = String(req?.query?.mode || 'all')
   const [ztf, nasa] = await Promise.all([
     mode === 'nasa' ? Promise.resolve([]) : fetchZtfAlerts(18),
     mode === 'ztf' ? Promise.resolve([]) : fetchNasaNeoScout(10),
