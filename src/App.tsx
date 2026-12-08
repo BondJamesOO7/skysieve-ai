@@ -1101,3 +1101,173 @@ export default function App() {
                     )
                   })}
                 </div>
+                <div style={{ position: 'relative', height: 195, borderRadius: 12, overflow: 'hidden', background: '#03060f', border: '1px solid #1e293b' }}>
+                  {!cutoutFailed ? (
+                    <img
+                      src={buildCutoutUrl(selected.ra, selected.dec, spectrum)}
+                      alt={`${activeSpectrum.label} sky cutout at RA ${selected.ra}, Dec ${selected.dec}`}
+                      onError={() => setCutoutFailed(true)}
+                      style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                    />
+                  ) : (
+                    <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 4, color: '#64748b', fontSize: 12, padding: 12, textAlign: 'center' }}>
+                      <span>{activeSpectrum.surveyLabel} · No Tile Coverage at Coordinate</span>
+                      <span style={{ fontFamily: 'monospace', fontSize: 11 }}>RA {selected.ra}°, Dec {selected.dec}°</span>
+                    </div>
+                  )}
+                  <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', pointerEvents: 'none' }}>
+                    <Crosshair size={34} color={activeSpectrum.accent} />
+                  </div>
+                  <div style={{ position: 'absolute', bottom: 8, left: 8, right: 8, display: 'flex', justifyContent: 'space-between', fontSize: 10, fontFamily: 'monospace', background: 'rgba(2, 6, 23, 0.82)', padding: '4px 8px', borderRadius: 6, color: '#e2e8f0' }}>
+                    <span style={{ color: activeSpectrum.accent }}>{activeSpectrum.surveyLabel} (0.18°)</span>
+                    <span>{selected.ra}°, {selected.dec}°</span>
+                  </div>
+                </div>
+
+                <LightCurveChart candidate={selected} />
+
+                <p style={{ margin: 0, fontSize: 12, lineHeight: 1.55, color: '#cbd5e1' }}>{selected.agentSummary}</p>
+
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    onClick={() => setDeepAuditOpen((v) => !v)}
+                    style={{
+                      flex: 1,
+                      padding: '8px 10px',
+                      borderRadius: 9,
+                      fontSize: 11,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      background: 'rgba(16, 185, 129, 0.16)',
+                      color: '#34d399',
+                      border: '1px solid rgba(16, 185, 129, 0.35)',
+                    }}
+                  >
+                    {deepAuditOpen ? 'Hide AI Follow-Up Protocol' : 'Run Deep AI Triage'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => exportDossier(selected)}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      padding: '8px 11px',
+                      borderRadius: 9,
+                      fontSize: 11,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      background: '#1e293b',
+                      color: '#e2e8f0',
+                      border: '1px solid #334155',
+                    }}
+                  >
+                    <Download size={13} />
+                    <span>JSON</span>
+                  </button>
+                </div>
+
+                {deepAuditOpen && (
+                  <div style={{ borderRadius: 10, background: '#040711', border: '1px solid rgba(16, 185, 129, 0.3)', padding: 11, fontSize: 11, lineHeight: 1.5, color: '#cbd5e1' }}>
+                    <strong style={{ color: '#34d399', display: 'block', marginBottom: 4 }}>AGENT FOLLOW-UP RECOMMENDATION:</strong>
+                    <div>1. Coordinate lock verified at RA {selected.ra}°, Dec {selected.dec}° ({selected.archive}).</div>
+                    <div>2. Priority tier {selected.metrics.priority} ({selected.anomalyScore}/100): cross-match Pan-STARRS DR2, 2MASS IR &amp; Gaia DR3 within 3.0 arcsec radius.</div>
+                    <div>3. Schedule multi-band g/r cadence imaging within 24h to constrain orbital/photometric evolution.</div>
+                  </div>
+                )}
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, fontSize: 12, borderTop: '1px solid #1e293b', paddingTop: 10 }}>
+                  <div>
+                    <div style={{ fontSize: 10, color: '#94a3b8' }}>APPARENT MAGNITUDE</div>
+                    <div style={{ fontWeight: 700, color: '#fff' }}>{selected.magnitude} mag</div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 10, color: '#94a3b8' }}>EPOCHS / OBSERVATIONS</div>
+                    <div style={{ fontWeight: 700, color: '#fff' }}>{selected.detections} detections</div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 10, color: '#94a3b8' }}>VARIATION / MOTION</div>
+                    <div style={{ fontWeight: 700, color: '#38bdf8' }}>{selected.metrics.rateOfChange}</div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 10, color: '#94a3b8' }}>CATALOG CROSS-MATCH</div>
+                    <div style={{ fontWeight: 700, color: '#34d399' }}>{selected.metrics.catalogMatch}</div>
+                  </div>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 7, marginTop: 4 }}>
+                  <a
+                    href={selected.explorerUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 5,
+                      padding: '10px 8px',
+                      borderRadius: 10,
+                      fontSize: 11,
+                      fontWeight: 800,
+                      background: '#38bdf8',
+                      color: '#020617',
+                      textDecoration: 'none',
+                    }}
+                  >
+                    <span>Archive</span>
+                    <ExternalLink size={13} />
+                  </a>
+                  <a
+                    href={buildStellariumUrl(selected.ra, selected.dec)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 5,
+                      padding: '10px 8px',
+                      borderRadius: 10,
+                      fontSize: 11,
+                      fontWeight: 800,
+                      background: '#1e293b',
+                      color: '#e2e8f0',
+                      border: '1px solid #334155',
+                      textDecoration: 'none',
+                    }}
+                  >
+                    <Activity size={13} />
+                    <span>Stellarium</span>
+                  </a>
+                  <a
+                    href={buildArxivUrl(selected)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 5,
+                      padding: '10px 8px',
+                      borderRadius: 10,
+                      fontSize: 11,
+                      fontWeight: 800,
+                      background: 'rgba(192, 132, 252, 0.16)',
+                      color: '#e9d5ff',
+                      border: '1px solid rgba(192, 132, 252, 0.35)',
+                      textDecoration: 'none',
+                    }}
+                  >
+                    <BookOpen size={13} />
+                    <span>arXiv</span>
+                  </a>
+                </div>
+              </div>
+            )}
+          </aside>
+        </section>
+      </main>
+    </div>
+  )
+}
