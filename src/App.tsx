@@ -7,12 +7,12 @@ import {
   Cpu,
   Crosshair,
   Database,
-  Download,
   ExternalLink,
   Eye,
   Filter,
   Loader2,
   Orbit,
+  Play,
   Radar,
   RefreshCw,
   RotateCcw,
@@ -23,6 +23,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
+import { AgentSwarmPanel, computeOrbitProjection } from './components/AgentSwarmPanel'
 
 interface SkyCandidate {
   id: string
@@ -88,7 +89,12 @@ const SPECTRUM_CONFIG: Record<
   },
 }
 
-const GRANT_TIERS = [500, 1500, 5000, 25000] as const
+const GRANT_TIERS = [
+  { usd: 500, plan: 'Continuous ZTF + Scout Sweep' },
+  { usd: 1500, plan: 'Multi-Agent Cross-Match + Skeptic' },
+  { usd: 5000, plan: '24/7 Overnight Swarm + MPC Pipeline' },
+  { usd: 25000, plan: 'Full Archival TNO/NEO Re-Mining' },
+] as const
 
 const CONSTELLATIONS: Array<{ name: string; stars: Array<[number, number]> }> = [
   { name: 'Orion', stars: [[88.8, 7.4], [81.3, 6.3], [84.0, -1.2], [85.2, -1.9], [86.9, -2.0], [86.9, -9.7], [78.6, -8.2]] },
@@ -150,45 +156,28 @@ function playCosmicPing(
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
     if (!AudioCtx) return
-    if (!audioCtxRef.current) {
-      audioCtxRef.current = new AudioCtx()
-    }
+    if (!audioCtxRef.current) audioCtxRef.current = new AudioCtx()
     const ctx = audioCtxRef.current
-    if (ctx.state === 'suspended') {
-      void ctx.resume()
-    }
+    if (ctx.state === 'suspended') void ctx.resume()
 
     const now = ctx.currentTime
     const osc = ctx.createOscillator()
-    const subOsc = ctx.createOscillator()
     const gain = ctx.createGain()
-
     const baseFreq = isSweep ? 320 : 280 + Math.min(100, Math.max(0, anomalyScore)) * 4.4
     osc.type = 'sine'
     osc.frequency.setValueAtTime(baseFreq, now)
-    osc.frequency.exponentialRampToValueAtTime(
-      isSweep ? baseFreq * 1.65 : baseFreq * 0.72,
-      now + (isSweep ? 0.42 : 0.28),
-    )
-
-    subOsc.type = 'triangle'
-    subOsc.frequency.setValueAtTime(baseFreq * 1.5, now)
-    subOsc.frequency.exponentialRampToValueAtTime(baseFreq * 1.1, now + 0.25)
+    osc.frequency.exponentialRampToValueAtTime(isSweep ? baseFreq * 1.65 : baseFreq * 0.72, now + 0.32)
 
     gain.gain.setValueAtTime(0.0001, now)
     gain.gain.exponentialRampToValueAtTime(0.065, now + 0.025)
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + (isSweep ? 0.45 : 0.3))
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.35)
 
     osc.connect(gain)
-    subOsc.connect(gain)
     gain.connect(ctx.destination)
-
     osc.start(now)
-    subOsc.start(now)
-    osc.stop(now + 0.48)
-    subOsc.stop(now + 0.48)
+    osc.stop(now + 0.38)
   } catch {
-    // Ignore autoplay restrictions if browser blocks audio
+    // Ignore autoplay restriction
   }
 }
 function SkyDomeCanvas({
@@ -214,8 +203,7 @@ function SkyDomeCanvas({
   useEffect(() => {
     if (!selectedId) return
     const target = candidates.find((c) => c.id === selectedId)
-    if (!target) return
-    setCenterRa(target.ra)
+    if (target) setCenterRa(target.ra)
   }, [selectedId, candidates])
 
   const backgroundStars = useMemo(() => {
@@ -386,6 +374,24 @@ function SkyDomeCanvas({
               ? '#34d399'
               : '#38bdf8'
 
+        const proj = computeOrbitProjection(c)
+        const nextPt = projectAitoff(proj.nextRa, proj.nextDec, w, h, centerRa, zoom)
+        if (Math.hypot(nextPt.x - pt.x, nextPt.y - pt.y) < rx * 0.45) {
+          ctx.save()
+          ctx.setLineDash([3, 3])
+          ctx.strokeStyle = isSelected ? 'rgba(251, 191, 36, 0.85)' : 'rgba(52, 211, 153, 0.45)'
+          ctx.lineWidth = isSelected ? 1.5 : 1
+          ctx.beginPath()
+          ctx.moveTo(pt.x, pt.y)
+          ctx.lineTo(nextPt.x, nextPt.y)
+          ctx.stroke()
+          ctx.beginPath()
+          ctx.arc(nextPt.x, nextPt.y, isSelected ? 2.5 : 1.6, 0, Math.PI * 2)
+          ctx.fillStyle = isSelected ? '#fbbf24' : '#34d399'
+          ctx.fill()
+          ctx.restore()
+        }
+
         ctx.beginPath()
         ctx.arc(pt.x, pt.y, (isSelected ? 12 : 6.5) + pulse * 4.5, 0, Math.PI * 2)
         ctx.strokeStyle = isSelected ? 'rgba(251, 191, 36, 0.65)' : 'rgba(56, 189, 248, 0.3)'
@@ -455,7 +461,6 @@ function SkyDomeCanvas({
     }
     return best
   }
-
   return (
     <div
       style={{
@@ -508,6 +513,7 @@ function SkyDomeCanvas({
         }}
         style={{ width: '100%', height: '100%', display: 'block', touchAction: 'none' }}
       />
+
       <div
         style={{
           position: 'absolute',
@@ -532,6 +538,7 @@ function SkyDomeCanvas({
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#38bdf8' }}>
           <span style={{ width: 8, height: 8, borderRadius: 99, background: '#38bdf8', display: 'inline-block' }} /> ZTF Transient
         </span>
+        <span style={{ color: 'rgba(52, 211, 153, 0.85)' }}>┄ +12h Trajectory</span>
         <span style={{ color: 'rgba(251, 191, 36, 0.7)' }}>--- Ecliptic</span>
       </div>
 
@@ -663,8 +670,8 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [spectrum, setSpectrum] = useState<SpectrumBand>('optical')
   const [cutoutFailed, setCutoutFailed] = useState(false)
-  const [deepAuditOpen, setDeepAuditOpen] = useState(false)
   const [sonarEnabled, setSonarEnabled] = useState(false)
+  const [overnightSim, setOvernightSim] = useState<{ running: boolean; progress: number } | null>(null)
   const audioCtxRef = useRef<AudioContext | null>(null)
 
   const handleSelectCandidate = (item: SkyCandidate) => {
@@ -702,18 +709,30 @@ export default function App() {
 
   useEffect(() => {
     setCutoutFailed(false)
-    setDeepAuditOpen(false)
-  }, [selected?.id])
+  }, [selected?.id, spectrum])
 
-  useEffect(() => {
-    setCutoutFailed(false)
-  }, [spectrum])
+  const startOvernightSimulation = () => {
+    setOvernightSim({ running: true, progress: 8 })
+    if (sonarEnabled) playCosmicPing(audioCtxRef, 88, true)
+    let pct = 8
+    const timer = window.setInterval(() => {
+      pct += 12
+      if (pct >= 100) {
+        window.clearInterval(timer)
+        setOvernightSim({ running: false, progress: 100 })
+      } else {
+        setOvernightSim({ running: true, progress: pct })
+      }
+    }, 240)
+  }
 
   const exportDossier = (item: SkyCandidate) => {
+    const proj = computeOrbitProjection(item)
     const payload = {
-      generatedBy: 'SkySieve AI Autonomous Triage Observatory',
+      generatedBy: 'SkySieve AI Autonomous Multi-Agent Observatory',
       exportedAtUtc: new Date().toISOString(),
       candidate: item,
+      orbitProjection12h: proj,
       multiSpectrumCutouts: {
         opticalDss2: buildCutoutUrl(item.ra, item.dec, 'optical'),
         infrared2Mass: buildCutoutUrl(item.ra, item.dec, 'infrared'),
@@ -734,6 +753,7 @@ export default function App() {
   const costPer1k = data?.batchStats.costPerThousandObjectsUsd ?? 0.14
   const projectedObjects = Math.round((grantUsd / costPer1k) * 1000)
   const projectedAnomalies = Math.round(projectedObjects * 0.018)
+  const activeTier = GRANT_TIERS.find((t) => t.usd === grantUsd) ?? GRANT_TIERS[1]
   const activeSpectrum = SPECTRUM_CONFIG[spectrum]
 
   return (
@@ -792,11 +812,11 @@ export default function App() {
                     border: '1px solid rgba(16,185,129,0.35)',
                   }}
                 >
-                  ● LIVE OBSERVATORY STREAM
+                  ● 5-AGENT AUTONOMOUS STREAM
                 </span>
               </div>
               <p style={{ margin: '2px 0 0', fontSize: 12, color: '#94a3b8' }}>
-                Autonomous AI anomaly hunting across ZTF / ALeRCE &amp; NASA JPL CNEOS public sky archives
+                Time-critical anomaly &amp; NEO discovery across ZTF / ALeRCE &amp; NASA JPL Scout before observation windows close
               </p>
             </div>
           </div>
@@ -807,9 +827,7 @@ export default function App() {
               onClick={() => {
                 const next = !sonarEnabled
                 setSonarEnabled(next)
-                if (next) {
-                  playCosmicPing(audioCtxRef, selected?.anomalyScore ?? 75, true)
-                }
+                if (next) playCosmicPing(audioCtxRef, selected?.anomalyScore ?? 75, true)
               }}
               style={{
                 display: 'inline-flex',
@@ -824,7 +842,6 @@ export default function App() {
                 color: sonarEnabled ? '#34d399' : '#94a3b8',
                 border: sonarEnabled ? '1px solid rgba(16, 185, 129, 0.45)' : '1px solid #334155',
               }}
-              title="Toggle Web Audio Cosmic Telemetry Sonar"
             >
               {sonarEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
               <span>Sonar {sonarEnabled ? 'ON' : 'OFF'}</span>
@@ -882,7 +899,7 @@ export default function App() {
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 700, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#7dd3fc' }}>
               <Compass size={15} />
-              <span>Aitoff All-Sky Celestial Projection (J2000 RA / Dec) · Click Any Object to Lock Telescope</span>
+              <span>Aitoff All-Sky Projection &amp; +12h Motion Vectors · Click Any Object to Dispatch Swarm</span>
             </div>
             <span style={{ fontSize: 11, fontFamily: 'monospace', color: '#94a3b8' }}>
               {data?.scannedAt ? `LAST SWEEP: ${data.scannedAt.replace('T', ' ').slice(0, 19)} UTC` : 'INITIALIZING TELEMETRY...'}
@@ -920,7 +937,7 @@ export default function App() {
           </div>
           <div style={{ borderRadius: 16, border: '1px solid rgba(192, 132, 252, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <Cpu size={14} color="#c084fc" /> <span>AI Triage Cost / 1k Objects</span>
+              <Cpu size={14} color="#c084fc" /> <span>5-Agent Triage Cost / 1k Objects</span>
             </div>
             <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#c084fc' }}>${costPer1k.toFixed(2)}</div>
           </div>
@@ -940,31 +957,74 @@ export default function App() {
                 <Sparkles size={14} /> <span>Compute &amp; Token Scaling Law · f(dollars) → Archival Discoveries</span>
               </div>
               <p style={{ margin: '4px 0 0', fontSize: 13, color: '#cbd5e1' }}>
-                Every $1 in frontier model tokens &amp; batch workers triages ~7,140 unreviewed public sky epochs.
+                Scaling Path ({activeTier.plan}): every $1 in frontier model tokens &amp; batch workers triages ~7,140 sky epochs.
               </p>
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
               {GRANT_TIERS.map((tier) => (
                 <button
-                  key={tier}
+                  key={tier.usd}
                   type="button"
-                  onClick={() => setGrantUsd(tier)}
+                  onClick={() => setGrantUsd(tier.usd)}
                   style={{
                     padding: '7px 13px',
                     borderRadius: 10,
                     fontSize: 12,
                     fontWeight: 800,
                     cursor: 'pointer',
-                    background: grantUsd === tier ? '#38bdf8' : 'rgba(15, 23, 42, 0.85)',
-                    color: grantUsd === tier ? '#020617' : '#cbd5e1',
+                    background: grantUsd === tier.usd ? '#38bdf8' : 'rgba(15, 23, 42, 0.85)',
+                    color: grantUsd === tier.usd ? '#020617' : '#cbd5e1',
                     border: '1px solid rgba(56, 189, 248, 0.35)',
                   }}
                 >
-                  ${tier.toLocaleString()} Grant
+                  ${tier.usd.toLocaleString()}
                 </button>
               ))}
+              <button
+                type="button"
+                onClick={startOvernightSimulation}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '7px 13px',
+                  borderRadius: 10,
+                  fontSize: 12,
+                  fontWeight: 800,
+                  cursor: 'pointer',
+                  background: 'rgba(16, 185, 129, 0.18)',
+                  color: '#34d399',
+                  border: '1px solid rgba(16, 185, 129, 0.45)',
+                }}
+              >
+                <Play size={13} />
+                <span>Simulate 24h Overnight Run</span>
+              </button>
             </div>
           </div>
+
+          {overnightSim && (
+            <div style={{ marginTop: 12, borderRadius: 12, background: '#040711', border: '1px solid rgba(16, 185, 129, 0.35)', padding: 12 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, fontFamily: 'monospace', color: '#34d399', marginBottom: 6 }}>
+                <span>
+                  {overnightSim.running
+                    ? `AUTONOMOUS OVERNIGHT SWARM RUNNING... ${overnightSim.progress}%`
+                    : '24H AUTONOMOUS OVERNIGHT RUN COMPLETE · 100%'}
+                </span>
+                <span>COST: $3.85 (27.5M TOKENS)</span>
+              </div>
+              <div style={{ height: 6, borderRadius: 99, background: '#1e293b', overflow: 'hidden', marginBottom: 8 }}>
+                <div style={{ width: `${overnightSim.progress}%`, height: '100%', background: 'linear-gradient(90deg, #38bdf8, #34d399)', transition: 'width 0.2s ease' }} />
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 8, fontSize: 11, color: '#cbd5e1' }}>
+                <div>• Ingested Alerts: <strong style={{ color: '#fff' }}>{Math.round(27500 * (overnightSim.progress / 100)).toLocaleString()}</strong></div>
+                <div>• Red-Team Filtered: <strong style={{ color: '#f472b6' }}>{Math.round(412 * (overnightSim.progress / 100))} artifacts</strong></div>
+                <div>• High-Confidence Survivors: <strong style={{ color: '#fbbf24' }}>{Math.max(1, Math.round(14 * (overnightSim.progress / 100)))} MPC-ready</strong></div>
+                <div>• Avg Alert → Dossier: <strong style={{ color: '#38bdf8' }}>11.4 sec</strong></div>
+              </div>
+            </div>
+          )}
+
           <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid rgba(148,163,184,0.16)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
             <div>
               <div style={{ fontSize: 11, color: '#94a3b8' }}>Total Sky Light-Curves / Tracklets Scanned</div>
@@ -1013,9 +1073,10 @@ export default function App() {
                 <Loader2 size={18} style={{ display: 'inline', marginRight: 8 }} /> Querying live ZTF &amp; NASA NEO archives...
               </div>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 680, overflowY: 'auto', paddingRight: 4 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 740, overflowY: 'auto', paddingRight: 4 }}>
                 {candidates.map((item) => {
                   const active = selected?.id === item.id
+                  const proj = computeOrbitProjection(item)
                   return (
                     <button
                       key={item.id}
@@ -1047,6 +1108,9 @@ export default function App() {
                           >
                             Score {item.anomalyScore}/100
                           </span>
+                          <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 6px', borderRadius: 6, background: 'rgba(244, 114, 182, 0.14)', color: '#f9a8d4' }}>
+                            ~{proj.windowHours}h window
+                          </span>
                         </div>
                         <span style={{ fontFamily: 'monospace', fontSize: 11, color: '#94a3b8' }}>
                           RA {item.ra}° · Dec {item.dec}°
@@ -1061,10 +1125,9 @@ export default function App() {
               </div>
             )}
           </div>
-
           <aside style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#cbd5e1' }}>
-              <Eye size={15} color="#38bdf8" /> <span>Multi-Spectrum Cutout &amp; Evidence Dossier</span>
+              <Eye size={15} color="#38bdf8" /> <span>Multi-Spectrum Cutout &amp; Autonomous Swarm</span>
             </div>
 
             {selected && (
@@ -1101,7 +1164,8 @@ export default function App() {
                     )
                   })}
                 </div>
-                <div style={{ position: 'relative', height: 195, borderRadius: 12, overflow: 'hidden', background: '#03060f', border: '1px solid #1e293b' }}>
+
+                <div style={{ position: 'relative', height: 185, borderRadius: 12, overflow: 'hidden', background: '#03060f', border: '1px solid #1e293b' }}>
                   {!cutoutFailed ? (
                     <img
                       src={buildCutoutUrl(selected.ra, selected.dec, spectrum)}
@@ -1111,7 +1175,7 @@ export default function App() {
                     />
                   ) : (
                     <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 4, color: '#64748b', fontSize: 12, padding: 12, textAlign: 'center' }}>
-                      <span>{activeSpectrum.surveyLabel} · No Tile Coverage at Coordinate</span>
+                      <span>{activeSpectrum.surveyLabel} · No Tile Coverage</span>
                       <span style={{ fontFamily: 'monospace', fontSize: 11 }}>RA {selected.ra}°, Dec {selected.dec}°</span>
                     </div>
                   )}
@@ -1126,94 +1190,14 @@ export default function App() {
 
                 <LightCurveChart candidate={selected} />
 
-                <p style={{ margin: 0, fontSize: 12, lineHeight: 1.55, color: '#cbd5e1' }}>{selected.agentSummary}</p>
+                <AgentSwarmPanel candidate={selected} onExportJson={exportDossier} />
 
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button
-                    type="button"
-                    onClick={() => setDeepAuditOpen((v) => !v)}
-                    style={{
-                      flex: 1,
-                      padding: '8px 10px',
-                      borderRadius: 9,
-                      fontSize: 11,
-                      fontWeight: 700,
-                      cursor: 'pointer',
-                      background: 'rgba(16, 185, 129, 0.16)',
-                      color: '#34d399',
-                      border: '1px solid rgba(16, 185, 129, 0.35)',
-                    }}
-                  >
-                    {deepAuditOpen ? 'Hide AI Follow-Up Protocol' : 'Run Deep AI Triage'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => exportDossier(selected)}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 5,
-                      padding: '8px 11px',
-                      borderRadius: 9,
-                      fontSize: 11,
-                      fontWeight: 700,
-                      cursor: 'pointer',
-                      background: '#1e293b',
-                      color: '#e2e8f0',
-                      border: '1px solid #334155',
-                    }}
-                  >
-                    <Download size={13} />
-                    <span>JSON</span>
-                  </button>
-                </div>
-
-                {deepAuditOpen && (
-                  <div style={{ borderRadius: 10, background: '#040711', border: '1px solid rgba(16, 185, 129, 0.3)', padding: 11, fontSize: 11, lineHeight: 1.5, color: '#cbd5e1' }}>
-                    <strong style={{ color: '#34d399', display: 'block', marginBottom: 4 }}>AGENT FOLLOW-UP RECOMMENDATION:</strong>
-                    <div>1. Coordinate lock verified at RA {selected.ra}°, Dec {selected.dec}° ({selected.archive}).</div>
-                    <div>2. Priority tier {selected.metrics.priority} ({selected.anomalyScore}/100): cross-match Pan-STARRS DR2, 2MASS IR &amp; Gaia DR3 within 3.0 arcsec radius.</div>
-                    <div>3. Schedule multi-band g/r cadence imaging within 24h to constrain orbital/photometric evolution.</div>
-                  </div>
-                )}
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, fontSize: 12, borderTop: '1px solid #1e293b', paddingTop: 10 }}>
-                  <div>
-                    <div style={{ fontSize: 10, color: '#94a3b8' }}>APPARENT MAGNITUDE</div>
-                    <div style={{ fontWeight: 700, color: '#fff' }}>{selected.magnitude} mag</div>
-                  </div>
-                  <div>
-                    <div style={{ fontSize: 10, color: '#94a3b8' }}>EPOCHS / OBSERVATIONS</div>
-                    <div style={{ fontWeight: 700, color: '#fff' }}>{selected.detections} detections</div>
-                  </div>
-                  <div>
-                    <div style={{ fontSize: 10, color: '#94a3b8' }}>VARIATION / MOTION</div>
-                    <div style={{ fontWeight: 700, color: '#38bdf8' }}>{selected.metrics.rateOfChange}</div>
-                  </div>
-                  <div>
-                    <div style={{ fontSize: 10, color: '#94a3b8' }}>CATALOG CROSS-MATCH</div>
-                    <div style={{ fontWeight: 700, color: '#34d399' }}>{selected.metrics.catalogMatch}</div>
-                  </div>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 7, marginTop: 4 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 7, marginTop: 2 }}>
                   <a
                     href={selected.explorerUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: 5,
-                      padding: '10px 8px',
-                      borderRadius: 10,
-                      fontSize: 11,
-                      fontWeight: 800,
-                      background: '#38bdf8',
-                      color: '#020617',
-                      textDecoration: 'none',
-                    }}
+                    style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5, padding: '10px 8px', borderRadius: 10, fontSize: 11, fontWeight: 800, background: '#38bdf8', color: '#020617', textDecoration: 'none' }}
                   >
                     <span>Archive</span>
                     <ExternalLink size={13} />
@@ -1222,20 +1206,7 @@ export default function App() {
                     href={buildStellariumUrl(selected.ra, selected.dec)}
                     target="_blank"
                     rel="noopener noreferrer"
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: 5,
-                      padding: '10px 8px',
-                      borderRadius: 10,
-                      fontSize: 11,
-                      fontWeight: 800,
-                      background: '#1e293b',
-                      color: '#e2e8f0',
-                      border: '1px solid #334155',
-                      textDecoration: 'none',
-                    }}
+                    style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5, padding: '10px 8px', borderRadius: 10, fontSize: 11, fontWeight: 800, background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', textDecoration: 'none' }}
                   >
                     <Activity size={13} />
                     <span>Stellarium</span>
@@ -1244,20 +1215,7 @@ export default function App() {
                     href={buildArxivUrl(selected)}
                     target="_blank"
                     rel="noopener noreferrer"
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: 5,
-                      padding: '10px 8px',
-                      borderRadius: 10,
-                      fontSize: 11,
-                      fontWeight: 800,
-                      background: 'rgba(192, 132, 252, 0.16)',
-                      color: '#e9d5ff',
-                      border: '1px solid rgba(192, 132, 252, 0.35)',
-                      textDecoration: 'none',
-                    }}
+                    style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5, padding: '10px 8px', borderRadius: 10, fontSize: 11, fontWeight: 800, background: 'rgba(192, 132, 252, 0.16)', color: '#e9d5ff', border: '1px solid rgba(192, 132, 252, 0.35)', textDecoration: 'none' }}
                   >
                     <BookOpen size={13} />
                     <span>arXiv</span>
