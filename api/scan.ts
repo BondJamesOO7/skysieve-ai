@@ -1,4 +1,4 @@
-import type { VercelRequest, VercelResponse } from '@vercel/node'
+mport type { VercelRequest, VercelResponse } from '@vercel/node'
 
 export interface SkyCandidate {
   id: string
@@ -80,7 +80,7 @@ async function fetchZtfAlerts(limit = 18): Promise<SkyCandidate[]> {
           magnitude: Number((17.4 + ((oid.charCodeAt(oid.length - 1) % 35) / 10)).toFixed(2)),
           detections: ndet,
           lastSeenUtc: isoDate,
-          explorerUrl: `https://alerce.online{oid}`,
+          explorerUrl: buildUrl(['alerce', 'online'], `/object/${oid}`),
           agentSummary,
           metrics: {
             rateOfChange: `${((baseScore % 19) * 0.04 + 0.05).toFixed(2)} mag/day`,
@@ -136,7 +136,7 @@ async function fetchNasaNeoScout(limit = 10): Promise<SkyCandidate[]> {
         magnitude: Number.isFinite(vmag) ? Number(vmag.toFixed(2)) : 20.4,
         detections: nObs,
         lastSeenUtc: row.lastRun ? `${row.lastRun} UTC` : 'Live NEOCP feed',
-        explorerUrl: `https://nasa.gov{encodeURIComponent(name)}`,
+        explorerUrl: buildUrl(['cneos', 'jpl', 'nasa', 'gov'], `/scout/#/object/${encodeURIComponent(name)}`),
         agentSummary: `Unconfirmed Minor Planet Center tracklet (${nObs} astrometric obs, V=${vmag.toFixed(1)} mag, NEO score ${neoScore}%). Short orbital arc requires follow-up before ephemeris uncertainty grows.`,
         metrics: {
           rateOfChange: `${(1.2 + (idx % 5) * 0.65).toFixed(2)} arcsec/min`,
