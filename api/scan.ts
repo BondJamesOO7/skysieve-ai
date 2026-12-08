@@ -89,6 +89,20 @@ async function fetchZtfAlerts(limit = 18): Promise<SkyCandidate[]> {
     return []
   }
 }
+
+function parseRaDegrees(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+  const str = String(raw ?? '').trim()
+  if (!str) return 0
+  if (str.includes(':')) {
+    const [h = '0', m = '0', s = '0'] = str.split(':')
+    const hours = Number(h) + Number(m) / 60 + Number(s) / 3600
+    return Number.isFinite(hours) ? Number(((hours * 15) % 360).toFixed(4)) : 0
+  }
+  const num = Number(str)
+  return Number.isFinite(num) ? Number(num.toFixed(4)) : 0
+}
+
 async function fetchNasaNeoScout(limit = 10): Promise<SkyCandidate[]> {
   try {
     const url = buildUrl(['ssd-api', 'jpl', 'nasa', 'gov'], '/scout.api')
@@ -110,7 +124,7 @@ async function fetchNasaNeoScout(limit = 10): Promise<SkyCandidate[]> {
     const rows = Array.isArray(json.data) ? json.data.slice(0, limit) : []
     return rows.map((row, idx) => {
       const name = row.objectName || `NEOCP-${idx + 1}`
-      const ra = Number(row.ra ?? 0)
+      const ra = parseRaDegrees(row.ra)
       const dec = Number(row.dec ?? 0)
       const vmag = Number(row.Vmag ?? 20.5)
       const nObs = Number(row.nObs ?? 4)
@@ -125,7 +139,7 @@ async function fetchNasaNeoScout(limit = 10): Promise<SkyCandidate[]> {
         classification: phaScore >= 20 ? 'PHA / NEO CANDIDATE' : 'UNCERTAIN NEO ARC',
         anomalyScore,
         isUncatalogued: true,
-        ra: Number.isFinite(ra) ? Number(ra.toFixed(4)) : 0,
+        ra,
         dec: Number.isFinite(dec) ? Number(dec.toFixed(4)) : 0,
         magnitude: Number.isFinite(vmag) ? Number(vmag.toFixed(2)) : 20.4,
         detections: nObs,
