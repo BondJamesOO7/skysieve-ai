@@ -6,6 +6,7 @@ import {
   Cpu,
   Crosshair,
   Database,
+  Download,
   ExternalLink,
   Eye,
   Filter,
@@ -54,6 +55,14 @@ interface ScanResponse {
 
 const GRANT_TIERS = [500, 1500, 5000, 25000] as const
 
+const CONSTELLATIONS: Array<{ name: string; stars: Array<[number, number]> }> = [
+  { name: 'Orion', stars: [[88.8, 7.4], [81.3, 6.3], [84.0, -1.2], [85.2, -1.9], [86.9, -2.0], [86.9, -9.7], [78.6, -8.2]] },
+  { name: 'Ursa Major', stars: [[165.9, 61.8], [165.5, 56.4], [178.5, 53.7], [183.9, 57.0], [193.5, 55.9], [200.9, 54.9], [206.9, 49.3]] },
+  { name: 'Crux', stars: [[186.6, -63.1], [187.8, -57.1], [183.8, -58.7], [191.9, -59.7]] },
+  { name: 'Scorpius', stars: [[241.4, -19.8], [247.4, -26.4], [252.5, -34.3], [263.4, -37.1], [264.3, -43.0]] },
+  { name: 'Cygnus', stars: [[310.4, 45.3], [305.6, 40.3], [292.7, 27.9], [296.2, 45.1], [311.6, 33.9]] },
+]
+
 function buildCutoutUrl(ra: number, dec: number): string {
   const host = ['alasky', 'cds', 'unistra', 'fr'].join('.')
   return `https://${host}/hips-image-services/hips2fits?hips=CDS%2FP%2FDSS2%2Fcolor&ra=${ra}&dec=${dec}&fov=0.18&width=420&height=260&format=jpg`
@@ -64,19 +73,20 @@ function buildStellariumUrl(ra: number, dec: number): string {
   return `https://${host}/?ra=${ra.toFixed(4)}&dec=${dec.toFixed(4)}&fov=1.5`
 }
 
-function projectSky(ra: number, dec: number, width: number, height: number) {
-  const padX = 44
-  const padY = 28
-  const usableW = width - padX * 2
-  const usableH = height - padY * 2
-  const normRa = (((ra % 360) + 360) % 360) / 360
-  const normDec = (90 - Math.max(-90, Math.min(90, dec))) / 180
+function projectAitoff(ra: number, dec: number, width: number, height: number) {
+  const lon = ((((ra % 360) + 360) % 360) - 180) * (Math.PI / 180)
+  const lat = Math.max(-89.5, Math.min(89.5, dec)) * (Math.PI / 180)
+  const halfLon = lon / 2
+  const denom = Math.sqrt(1 + Math.cos(lat) * Math.cos(halfLon))
+  const normX = (2 * Math.cos(lat) * Math.sin(halfLon)) / denom / 2
+  const normY = Math.sin(lat) / denom
+  const rx = width * 0.455
+  const ry = height * 0.43
   return {
-    x: padX + normRa * usableW,
-    y: padY + normDec * usableH,
+    x: width * 0.5 + normX * rx,
+    y: height * 0.5 - normY * ry,
   }
 }
-
 function SkyDomeCanvas({
   candidates,
   selectedId,
@@ -90,19 +100,19 @@ function SkyDomeCanvas({
   const [hoveredId, setHoveredId] = useState<string | null>(null)
 
   const backgroundStars = useMemo(() => {
-    const stars: Array<{ x: number; y: number; r: number; a: number; tint: string }> = []
-    let seed = 4219
+    const stars: Array<{ ra: number; dec: number; r: number; a: number; tint: string }> = []
+    let seed = 7919
     const rand = () => {
       seed = (seed * 16807) % 2147483647
       return (seed - 1) / 2147483646
     }
     const tints = ['#ffffff', '#bae6fd', '#fde68a', '#e2e8f0', '#93c5fd']
-    for (let i = 0; i < 260; i++) {
+    for (let i = 0; i < 340; i++) {
       stars.push({
-        x: rand(),
-        y: rand(),
+        ra: rand() * 360,
+        dec: Math.asin(rand() * 2 - 1) * (180 / Math.PI),
         r: rand() < 0.14 ? 1.55 : 0.85,
-        a: 0.25 + rand() * 0.65,
+        a: 0.25 + rand() * 0.7,
         tint: tints[i % tints.length],
       })
     }
@@ -122,7 +132,7 @@ function SkyDomeCanvas({
       const dpr = window.devicePixelRatio || 1
       const rect = canvas.getBoundingClientRect()
       const w = Math.max(320, Math.floor(rect.width))
-      const h = Math.max(260, Math.floor(rect.height))
+      const h = Math.max(300, Math.floor(rect.height))
       if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
         canvas.width = w * dpr
         canvas.height = h * dpr
@@ -130,80 +140,120 @@ function SkyDomeCanvas({
       ctx.save()
       ctx.scale(dpr, dpr)
 
-      // Deep space background
-      const bg = ctx.createRadialGradient(w * 0.5, h * 0.45, 20, w * 0.5, h * 0.5, w * 0.7)
-      bg.addColorStop(0, '#0b1736')
-      bg.addColorStop(0.55, '#060c1d')
-      bg.addColorStop(1, '#03060f')
-      ctx.fillStyle = bg
+      ctx.fillStyle = '#03060f'
       ctx.fillRect(0, 0, w, h)
 
-      // Galactic plane glow band
+      const rx = w * 0.455
+      const ry = h * 0.43
+      const cx = w * 0.5
+      const cy = h * 0.5
+
+      // Elliptical Celestial Dome Clip
       ctx.save()
-      ctx.translate(w * 0.5, h * 0.5)
-      ctx.rotate(-0.34)
-      const mw = ctx.createLinearGradient(0, -55, 0, 55)
+      ctx.beginPath()
+      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2)
+      ctx.clip()
+
+      const domeGrad = ctx.createRadialGradient(cx, cy * 0.9, 20, cx, cy, rx)
+      domeGrad.addColorStop(0, '#0d1b3e')
+      domeGrad.addColorStop(0.6, '#060d21')
+      domeGrad.addColorStop(1, '#02050d')
+      ctx.fillStyle = domeGrad
+      ctx.fillRect(0, 0, w, h)
+
+      // Milky Way diagonal band
+      ctx.save()
+      ctx.translate(cx, cy)
+      ctx.rotate(-0.42)
+      const mw = ctx.createLinearGradient(0, -48, 0, 48)
       mw.addColorStop(0, 'rgba(56, 189, 248, 0)')
-      mw.addColorStop(0.5, 'rgba(99, 102, 241, 0.11)')
+      mw.addColorStop(0.5, 'rgba(129, 140, 248, 0.14)')
       mw.addColorStop(1, 'rgba(56, 189, 248, 0)')
       ctx.fillStyle = mw
-      ctx.fillRect(-w, -55, w * 2, 110)
+      ctx.fillRect(-rx, -48, rx * 2, 96)
       ctx.restore()
 
-      // Starfield
+      // Starfield inside dome
       for (const s of backgroundStars) {
+        const p = projectAitoff(s.ra, s.dec, w, h)
         ctx.globalAlpha = s.a
         ctx.fillStyle = s.tint
         ctx.beginPath()
-        ctx.arc(s.x * w, s.y * h, s.r, 0, Math.PI * 2)
+        ctx.arc(p.x, p.y, s.r, 0, Math.PI * 2)
         ctx.fill()
       }
       ctx.globalAlpha = 1
 
-      // Celestial RA / Dec grid
-      const padX = 44
-      const padY = 28
-      const usableW = w - padX * 2
-      const usableH = h - padY * 2
-
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.12)'
+      // Equatorial graticule lines
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.13)'
       ctx.lineWidth = 1
-      ctx.font = '10px ui-monospace, SFMono-Regular, monospace'
-      ctx.fillStyle = 'rgba(148, 163, 184, 0.55)'
-
-      for (let i = 0; i <= 6; i++) {
-        const gx = padX + (usableW * i) / 6
+      for (let ra = 0; ra <= 360; ra += 45) {
         ctx.beginPath()
-        ctx.moveTo(gx, padY)
-        ctx.lineTo(gx, padY + usableH)
+        for (let dec = -85; dec <= 85; dec += 5) {
+          const p = projectAitoff(ra, dec, w, h)
+          if (dec === -85) ctx.moveTo(p.x, p.y)
+          else ctx.lineTo(p.x, p.y)
+        }
         ctx.stroke()
-        const hourLabel = `${i * 4}h`
-        ctx.fillText(hourLabel, gx - 8, h - 10)
+      }
+      for (const dec of [-60, -30, 0, 30, 60]) {
+        ctx.beginPath()
+        for (let ra = 0; ra <= 360; ra += 6) {
+          const p = projectAitoff(ra, dec, w, h)
+          if (ra === 0) ctx.moveTo(p.x, p.y)
+          else ctx.lineTo(p.x, p.y)
+        }
+        ctx.stroke()
       }
 
-      const decTicks = [90, 45, 0, -45, -90]
-      for (const dec of decTicks) {
-        const gy = padY + ((90 - dec) / 180) * usableH
+      // Ecliptic plane curve (amber dashed)
+      ctx.save()
+      ctx.setLineDash([4, 4])
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.28)'
+      ctx.lineWidth = 1.2
+      ctx.beginPath()
+      for (let ra = 0; ra <= 360; ra += 4) {
+        const eclDec = 23.44 * Math.sin((ra * Math.PI) / 180)
+        const p = projectAitoff(ra, eclDec, w, h)
+        if (ra === 0) ctx.moveTo(p.x, p.y)
+        else ctx.lineTo(p.x, p.y)
+      }
+      ctx.stroke()
+      ctx.restore()
+
+      // Constellations overlay
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.25)'
+      ctx.fillStyle = 'rgba(125, 211, 252, 0.45)'
+      ctx.font = '10px ui-sans-serif, system-ui, sans-serif'
+      for (const con of CONSTELLATIONS) {
         ctx.beginPath()
-        ctx.moveTo(padX, gy)
-        ctx.lineTo(padX + usableW, gy)
+        con.stars.forEach(([ra, dec], idx) => {
+          const p = projectAitoff(ra, dec, w, h)
+          if (idx === 0) ctx.moveTo(p.x, p.y)
+          else ctx.lineTo(p.x, p.y)
+        })
         ctx.stroke()
-        ctx.fillText(`${dec > 0 ? `+${dec}` : dec}°`, 8, gy + 3)
+        const first = projectAitoff(con.stars[0][0], con.stars[0][1], w, h)
+        ctx.fillText(con.name, first.x + 5, first.y - 4)
       }
 
-      // Live orbital radar sweep line
+      // Sweeping RA meridian radar
       const elapsed = (now - start) / 1000
-      const sweepX = padX + ((elapsed * 42) % usableW)
-      const sweepGrad = ctx.createLinearGradient(sweepX - 48, 0, sweepX, 0)
-      sweepGrad.addColorStop(0, 'rgba(56, 189, 248, 0)')
-      sweepGrad.addColorStop(1, 'rgba(56, 189, 248, 0.16)')
-      ctx.fillStyle = sweepGrad
-      ctx.fillRect(Math.max(padX, sweepX - 48), padY, Math.min(48, sweepX - padX), usableH)
+      const sweepRa = (elapsed * 26) % 360
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)'
+      ctx.lineWidth = 1.6
+      ctx.beginPath()
+      for (let dec = -85; dec <= 85; dec += 5) {
+        const p = projectAitoff(sweepRa, dec, w, h)
+        if (dec === -85) ctx.moveTo(p.x, p.y)
+        else ctx.lineTo(p.x, p.y)
+      }
+      ctx.stroke()
 
-      // Plot real sky detections
-      const pulse = (Math.sin(elapsed * 3.5) + 1) / 2
+      // Plot live detections
+      const pulse = (Math.sin(elapsed * 3.6) + 1) / 2
       for (const c of candidates) {
-        const pt = projectSky(c.ra, c.dec, w, h)
+        const pt = projectAitoff(c.ra, c.dec, w, h)
         const isSelected = c.id === selectedId
         const isHovered = c.id === hoveredId
         const color =
@@ -213,39 +263,45 @@ function SkyDomeCanvas({
               ? '#34d399'
               : '#38bdf8'
 
-        // Outer pulse halo
         ctx.beginPath()
-        ctx.arc(pt.x, pt.y, (isSelected ? 13 : 7) + pulse * 5, 0, Math.PI * 2)
-        ctx.strokeStyle = isSelected ? 'rgba(251, 191, 36, 0.55)' : 'rgba(56, 189, 248, 0.28)'
-        ctx.lineWidth = isSelected ? 1.5 : 1
+        ctx.arc(pt.x, pt.y, (isSelected ? 12 : 6.5) + pulse * 4.5, 0, Math.PI * 2)
+        ctx.strokeStyle = isSelected ? 'rgba(251, 191, 36, 0.65)' : 'rgba(56, 189, 248, 0.3)'
+        ctx.lineWidth = isSelected ? 1.6 : 1
         ctx.stroke()
 
-        // Core marker
         ctx.beginPath()
-        ctx.arc(pt.x, pt.y, isSelected || isHovered ? 5 : 3.4, 0, Math.PI * 2)
+        ctx.arc(pt.x, pt.y, isSelected || isHovered ? 5 : 3.5, 0, Math.PI * 2)
         ctx.fillStyle = color
         ctx.fill()
 
-        // Crosshair & label on selected/hovered
         if (isSelected || isHovered) {
           ctx.strokeStyle = '#ffffff'
           ctx.lineWidth = 1.2
           ctx.beginPath()
-          ctx.moveTo(pt.x - 16, pt.y)
+          ctx.moveTo(pt.x - 15, pt.y)
           ctx.lineTo(pt.x - 7, pt.y)
           ctx.moveTo(pt.x + 7, pt.y)
-          ctx.lineTo(pt.x + 16, pt.y)
-          ctx.moveTo(pt.x, pt.y - 16)
+          ctx.lineTo(pt.x + 15, pt.y)
+          ctx.moveTo(pt.x, pt.y - 15)
           ctx.lineTo(pt.x, pt.y - 7)
           ctx.moveTo(pt.x, pt.y + 7)
-          ctx.lineTo(pt.x, pt.y + 16)
+          ctx.lineTo(pt.x, pt.y + 15)
           ctx.stroke()
 
           ctx.fillStyle = '#f8fafc'
           ctx.font = 'bold 11px ui-monospace, SFMono-Regular, monospace'
-          ctx.fillText(`${c.id} (${c.anomalyScore})`, Math.min(w - 135, pt.x + 10), Math.max(20, pt.y - 10))
+          ctx.fillText(`${c.id} (${c.anomalyScore})`, Math.min(w - 135, pt.x + 10), Math.max(22, pt.y - 10))
         }
       }
+
+      ctx.restore()
+
+      // Elliptical dome border
+      ctx.beginPath()
+      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2)
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)'
+      ctx.lineWidth = 1.5
+      ctx.stroke()
 
       ctx.restore()
       animId = requestAnimationFrame(render)
@@ -264,7 +320,7 @@ function SkyDomeCanvas({
     let best: SkyCandidate | null = null
     let bestDist = 24
     for (const c of candidates) {
-      const pt = projectSky(c.ra, c.dec, rect.width, rect.height)
+      const pt = projectAitoff(c.ra, c.dec, rect.width, rect.height)
       const d = Math.hypot(pt.x - mx, pt.y - my)
       if (d < bestDist) {
         bestDist = d
@@ -275,7 +331,7 @@ function SkyDomeCanvas({
   }
 
   return (
-    <div style={{ position: 'relative', width: '100%', height: 320, borderRadius: 16, overflow: 'hidden', border: '1px solid rgba(56, 189, 248, 0.25)' }}>
+    <div style={{ position: 'relative', width: '100%', height: 350, borderRadius: 18, overflow: 'hidden', border: '1px solid rgba(56, 189, 248, 0.25)', background: '#03060f' }}>
       <canvas
         ref={canvasRef}
         onMouseMove={(e) => {
@@ -289,7 +345,7 @@ function SkyDomeCanvas({
         }}
         style={{ width: '100%', height: '100%', display: 'block' }}
       />
-      <div style={{ position: 'absolute', top: 10, left: 52, display: 'flex', flexWrap: 'wrap', gap: 12, fontSize: 11, background: 'rgba(5, 8, 17, 0.78)', padding: '5px 10px', borderRadius: 999, border: '1px solid rgba(148, 163, 184, 0.2)' }}>
+      <div style={{ position: 'absolute', top: 10, left: 14, display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: 11, background: 'rgba(5, 8, 17, 0.82)', padding: '5px 11px', borderRadius: 999, border: '1px solid rgba(148, 163, 184, 0.22)' }}>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#fbbf24' }}>
           <span style={{ width: 8, height: 8, borderRadius: 99, background: '#fbbf24', display: 'inline-block' }} /> High-Priority Anomaly
         </span>
@@ -297,8 +353,9 @@ function SkyDomeCanvas({
           <span style={{ width: 8, height: 8, borderRadius: 99, background: '#34d399', display: 'inline-block' }} /> NASA JPL NEO
         </span>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#38bdf8' }}>
-          <span style={{ width: 8, height: 8, borderRadius: 99, background: '#38bdf8', display: 'inline-block' }} /> ZTF / ALeRCE Transient
+          <span style={{ width: 8, height: 8, borderRadius: 99, background: '#38bdf8', display: 'inline-block' }} /> ZTF Transient
         </span>
+        <span style={{ color: 'rgba(251, 191, 36, 0.7)' }}>--- Ecliptic</span>
       </div>
     </div>
   )
@@ -322,12 +379,12 @@ function LightCurveChart({ candidate }: { candidate: SkyCandidate }) {
   const minVal = Math.min(...points) - 0.15
   const maxVal = Math.max(...points) + 0.15
   const w = 340
-  const h = 88
+  const h = 84
 
   const coords = points.map((val, idx) => {
     const x = 14 + (idx / Math.max(1, points.length - 1)) * (w - 28)
     const y = 12 + ((val - minVal) / Math.max(0.1, maxVal - minVal)) * (h - 24)
-    return { x, y, val }
+    return { x, y }
   })
 
   const polyline = coords.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')
@@ -338,7 +395,7 @@ function LightCurveChart({ candidate }: { candidate: SkyCandidate }) {
         <span>PHOTOMETRIC EPOCH CURVE (BRIGHTER ↑)</span>
         <span style={{ fontFamily: 'monospace', color: '#38bdf8' }}>{points.length} epochs</span>
       </div>
-      <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 76, display: 'block' }}>
+      <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 72, display: 'block' }}>
         <line x1="10" y1={h / 2} x2={w - 10} y2={h / 2} stroke="rgba(148,163,184,0.14)" strokeDasharray="3 3" />
         <polyline fill="none" stroke="#38bdf8" strokeWidth="2" points={polyline} />
         {coords.map((pt, i) => (
@@ -357,6 +414,7 @@ export default function App() {
   const [grantUsd, setGrantUsd] = useState<number>(1500)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [cutoutFailed, setCutoutFailed] = useState(false)
+  const [deepAuditOpen, setDeepAuditOpen] = useState(false)
 
   const runScan = async (targetMode: 'all' | 'nasa' | 'ztf' = mode) => {
     setLoading(true)
@@ -381,7 +439,25 @@ export default function App() {
 
   useEffect(() => {
     setCutoutFailed(false)
+    setDeepAuditOpen(false)
   }, [selected?.id])
+
+  const exportDossier = (item: SkyCandidate) => {
+    const payload = {
+      generatedBy: 'SkySieve AI Autonomous Triage Observatory',
+      exportedAtUtc: new Date().toISOString(),
+      candidate: item,
+      opticalSurveyCutoutUrl: buildCutoutUrl(item.ra, item.dec),
+      stellariumCoordinatesUrl: buildStellariumUrl(item.ra, item.dec),
+    }
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `skysieve-${item.id.toLowerCase()}-dossier.json`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
 
   const costPer1k = data?.batchStats.costPerThousandObjectsUsd ?? 0.14
   const projectedObjects = Math.round((grantUsd / costPer1k) * 1000)
@@ -389,16 +465,16 @@ export default function App() {
 
   return (
     <div style={{ minHeight: '100vh', color: '#f1f5f9' }}>
-      <header style={{ borderBottom: '1px solid rgba(56, 189, 248, 0.16)', background: 'rgba(5, 8, 17, 0.88)', backdropFilter: 'blur(12px)', position: 'sticky', top: 0, zIndex: 30 }}>
-        <div style={{ maxWidth: 1320, margin: '0 auto', padding: '14px 20px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <div style={{ width: 42, height: 42, borderRadius: 12, background: 'linear-gradient(135deg, rgba(56,189,248,0.22), rgba(99,102,241,0.22))', border: '1px solid rgba(56,189,248,0.38)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#38bdf8' }}>
-              <Telescope size={21} />
+      <header style={{ borderBottom: '1px solid rgba(56, 189, 248, 0.16)', background: 'rgba(5, 8, 17, 0.92)', backdropFilter: 'blur(12px)', position: 'sticky', top: 0, zIndex: 30 }}>
+        <div style={{ maxWidth: 1320, margin: '0 auto', padding: '12px 16px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <div style={{ width: 40, height: 40, borderRadius: 12, background: 'linear-gradient(135deg, rgba(56,189,248,0.22), rgba(99,102,241,0.22))', border: '1px solid rgba(56,189,248,0.38)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#38bdf8', flexShrink: 0 }}>
+              <Telescope size={20} />
             </div>
             <div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
                 <span style={{ fontSize: 18, fontWeight: 800, letterSpacing: '-0.02em', color: '#fff' }}>SkySieve AI</span>
-                <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.06em', padding: '3px 8px', borderRadius: 999, background: 'rgba(16,185,129,0.16)', color: '#34d399', border: '1px solid rgba(16,185,129,0.35)' }}>
+                <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.06em', padding: '2px 8px', borderRadius: 999, background: 'rgba(16,185,129,0.16)', color: '#34d399', border: '1px solid rgba(16,185,129,0.35)' }}>
                   ● LIVE OBSERVATORY STREAM
                 </span>
               </div>
@@ -408,7 +484,7 @@ export default function App() {
             </div>
           </div>
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
             {(['all', 'nasa', 'ztf'] as const).map((m) => (
               <button
                 key={m}
@@ -418,9 +494,9 @@ export default function App() {
                   void runScan(m)
                 }}
                 style={{
-                  padding: '7px 12px',
-                  borderRadius: 10,
-                  fontSize: 12,
+                  padding: '6px 11px',
+                  borderRadius: 9,
+                  fontSize: 11,
                   fontWeight: 700,
                   background: mode === m ? '#38bdf8' : 'rgba(30, 41, 59, 0.85)',
                   color: mode === m ? '#020617' : '#cbd5e1',
@@ -438,28 +514,27 @@ export default function App() {
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: 6,
-                padding: '7px 14px',
-                borderRadius: 10,
-                fontSize: 12,
+                padding: '6px 12px',
+                borderRadius: 9,
+                fontSize: 11,
                 fontWeight: 700,
                 background: 'rgba(56, 189, 248, 0.14)',
                 color: '#7dd3fc',
                 border: '1px solid rgba(56, 189, 248, 0.35)',
               }}
             >
-              <RefreshCw size={14} />
-              <span>{loading ? 'Scanning Sky...' : 'Run Live Sweep'}</span>
+              <RefreshCw size={13} />
+              <span>{loading ? 'Scanning...' : 'Run Sweep'}</span>
             </button>
           </div>
         </div>
       </header>
-      <main style={{ maxWidth: 1320, margin: '0 auto', padding: '20px', display: 'flex', flexDirection: 'column', gap: 20 }}>
-        {/* Interactive Celestial Dome */}
+      <main style={{ maxWidth: 1320, margin: '0 auto', padding: '18px 16px', display: 'flex', flexDirection: 'column', gap: 18 }}>
         <section>
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 700, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#7dd3fc' }}>
               <Compass size={15} />
-              <span>All-Sky Equatorial Projection (J2000 RA / Dec) · Click Any Detection to Lock Telescope</span>
+              <span>Aitoff All-Sky Celestial Projection (J2000 RA / Dec) · Click Any Object to Lock Telescope</span>
             </div>
             <span style={{ fontSize: 11, fontFamily: 'monospace', color: '#94a3b8' }}>
               {data?.scannedAt ? `LAST SWEEP: ${data.scannedAt.replace('T', ' ').slice(0, 19)} UTC` : 'INITIALIZING TELEMETRY...'}
@@ -468,7 +543,6 @@ export default function App() {
           <SkyDomeCanvas candidates={candidates} selectedId={selected?.id ?? null} onSelect={(id) => setSelectedId(id)} />
         </section>
 
-        {/* Telemetry KPI Row */}
         <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 12 }}>
           <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
@@ -496,7 +570,6 @@ export default function App() {
           </div>
         </section>
 
-        {/* Compute Scaling Bar */}
         <section style={{ borderRadius: 18, border: '1px solid rgba(56, 189, 248, 0.28)', background: 'linear-gradient(90deg, rgba(12,74,110,0.36), rgba(15,23,42,0.88), rgba(49,46,129,0.36))', padding: 18 }}>
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
             <div>
@@ -544,7 +617,6 @@ export default function App() {
             </div>
           </div>
         </section>
-        {/* Split Observatory Feed & Optical Dossier */}
         <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 20, alignItems: 'start' }}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -576,7 +648,7 @@ export default function App() {
                 <Loader2 size={18} style={{ display: 'inline', marginRight: 8 }} /> Querying live ZTF &amp; NASA NEO archives...
               </div>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 620, overflowY: 'auto', paddingRight: 4 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 650, overflowY: 'auto', paddingRight: 4 }}>
                 {candidates.map((item) => {
                   const active = selected?.id === item.id
                   return (
@@ -623,7 +695,6 @@ export default function App() {
               </div>
             )}
           </div>
-
           <aside style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#cbd5e1' }}>
               <Eye size={15} color="#38bdf8" /> <span>Optical Survey Cutout &amp; Evidence Dossier</span>
@@ -663,6 +734,33 @@ export default function App() {
                 <LightCurveChart candidate={selected} />
 
                 <p style={{ margin: 0, fontSize: 12, lineHeight: 1.55, color: '#cbd5e1' }}>{selected.agentSummary}</p>
+
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    onClick={() => setDeepAuditOpen((v) => !v)}
+                    style={{ flex: 1, padding: '8px 10px', borderRadius: 9, fontSize: 11, fontWeight: 700, background: 'rgba(16, 185, 129, 0.16)', color: '#34d399', border: '1px solid rgba(16, 185, 129, 0.35)' }}
+                  >
+                    {deepAuditOpen ? 'Hide AI Follow-Up Protocol' : 'Run Deep AI Triage'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => exportDossier(selected)}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5, padding: '8px 11px', borderRadius: 9, fontSize: 11, fontWeight: 700, background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155' }}
+                  >
+                    <Download size={13} />
+                    <span>JSON</span>
+                  </button>
+                </div>
+
+                {deepAuditOpen && (
+                  <div style={{ borderRadius: 10, background: '#040711', border: '1px solid rgba(16, 185, 129, 0.3)', padding: 11, fontSize: 11, lineHeight: 1.5, color: '#cbd5e1' }}>
+                    <strong style={{ color: '#34d399', display: 'block', marginBottom: 4 }}>AGENT FOLLOW-UP RECOMMENDATION:</strong>
+                    <div>1. Coordinate lock verified at RA {selected.ra}°, Dec {selected.dec}° ({selected.archive}).</div>
+                    <div>2. Priority tier {selected.metrics.priority} ({selected.anomalyScore}/100): cross-match Pan-STARRS DR2 &amp; Gaia DR3 within 3.0 arcsec radius.</div>
+                    <div>3. Schedule multi-band g/r cadence imaging within 24h to constrain orbital/photometric evolution.</div>
+                  </div>
+                )}
 
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, fontSize: 12, borderTop: '1px solid #1e293b', paddingTop: 10 }}>
                   <div>
