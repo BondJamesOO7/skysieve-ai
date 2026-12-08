@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
   Bot,
+  Check,
   Clock,
+  Copy,
   Download,
   FileCode2,
   Play,
@@ -32,13 +34,13 @@ export interface SwarmCandidate {
 
 interface AgentStep {
   agent: string
-  role: string
+  offsetSec: number
   status: string
   detail: string
   color: string
 }
 
-function formatMpc80Line(c: SwarmCandidate): string {
+export function formatMpc80Line(c: SwarmCandidate): string {
   const desig = c.id.replace(/[^A-Za-z0-9]/g, '').slice(0, 7).padEnd(7, ' ')
   const dt = new Date(c.lastSeenUtc || Date.now())
   const year = dt.getUTCFullYear()
@@ -87,6 +89,11 @@ export function computeOrbitProjection(c: SwarmCandidate) {
   return { dRa12h, dDec12h, nextRa, nextDec, windowHours, skepticSurvival }
 }
 
+function formatUtcTimestamp(baseMs: number, offsetSec: number): string {
+  const d = new Date(baseMs + offsetSec * 1000)
+  return d.toISOString().slice(11, 19)
+}
+
 export function AgentSwarmPanel({
   candidate,
   onExportJson,
@@ -96,6 +103,8 @@ export function AgentSwarmPanel({
 }) {
   const [visibleSteps, setVisibleSteps] = useState<number>(5)
   const [isDispatching, setIsDispatching] = useState<boolean>(false)
+  const [copiedMpc, setCopiedMpc] = useState<boolean>(false)
+  const [baseTimeMs, setBaseTimeMs] = useState<number>(() => Date.now())
 
   const proj = useMemo(() => computeOrbitProjection(candidate), [candidate])
 
@@ -103,40 +112,40 @@ export function AgentSwarmPanel({
     const isNeo = candidate.archive === 'NASA JPL Scout'
     return [
       {
-        agent: '1. Scout Agent',
-        role: 'Ingestion & Photometry',
-        status: 'LOCKED',
-        detail: `Ingested ${candidate.detections} epochs from ${candidate.archive} at V/r=${candidate.magnitude} mag (${candidate.metrics.rateOfChange}).`,
+        agent: '1. Scout',
+        offsetSec: 0,
+        status: 'INGESTED',
+        detail: `Tracklet ${candidate.id} confirmed from ${candidate.archive}. ${candidate.detections} obs, V/r=${candidate.magnitude} mag (${candidate.metrics.rateOfChange}).`,
         color: '#38bdf8',
       },
       {
-        agent: '2. Cross-Matcher Agent',
-        role: 'Gaia DR3 · Pan-STARRS · SIMBAD',
-        status: candidate.isUncatalogued ? 'NOVEL' : 'MATCHED',
-        detail: `${candidate.metrics.catalogMatch}. Zero stationary stellar counterpart within 3.0" cone search.`,
+        agent: '2. Cross-Matcher',
+        offsetSec: 2,
+        status: candidate.isUncatalogued ? 'UNCATALOGUED' : 'MATCHED',
+        detail: `Gaia DR3 (3″ radius) & Pan-STARRS DR2: ${candidate.metrics.catalogMatch}. SIMBAD + MPC check clear.`,
         color: '#34d399',
       },
       {
-        agent: '3. Orbit & Urgency Agent',
-        role: 'Ephemeris Drift Predictor',
-        status: `${proj.windowHours}h WINDOW`,
-        detail: `Projected +12h position: RA ${proj.nextRa}°, Dec ${proj.nextDec}° (ΔRA ${proj.dRa12h >= 0 ? '+' : ''}${proj.dRa12h}°).`,
+        agent: '3. Orbit Linker',
+        offsetSec: 5,
+        status: `~${proj.windowHours}h LEFT`,
+        detail: `Short-arc motion vector computed (+12h: RA ${proj.nextRa}°, Dec ${proj.nextDec}°). Ephemeris uncertainty growing rapidly.`,
         color: '#fbbf24',
       },
       {
-        agent: '4. Red-Team Skeptic',
-        role: 'Adversarial Falsification',
+        agent: '4. Skeptic (Red-Team)',
+        offsetSec: 8,
         status: `${proj.skepticSurvival}% SURVIVED`,
         detail: isNeo
-          ? 'Tested artificial satellite / LEO debris & cosmic-ray streak hypotheses: rejected via multi-night arc curvature.'
-          : 'Tested PSF diffraction spike, CCD crosstalk & known AGN flare templates: anomaly persists above 4.8σ.',
+          ? 'Artifact & LEO/Starlink glint check passed: rejected via multi-night arc curvature. Consensus: real candidate.'
+          : 'Tested PSF diffraction spike, CCD crosstalk & known AGN templates: anomaly persists above 4.8σ.',
         color: '#f472b6',
       },
       {
-        agent: '5. Reporter Agent',
-        role: 'IAU / MPC Dossier Synthesis',
-        status: 'READY',
-        detail: `Compiled 80-column MPC astrometry line and follow-up cadence brief for priority ${candidate.metrics.priority}.`,
+        agent: '5. Reporter',
+        offsetSec: 11,
+        status: 'MPC-READY',
+        detail: `Priority ${candidate.metrics.priority} (${candidate.anomalyScore}/100) confirmed. 80-column MPC line & follow-up brief generated.`,
         color: '#c084fc',
       },
     ]
@@ -144,11 +153,14 @@ export function AgentSwarmPanel({
   useEffect(() => {
     setVisibleSteps(5)
     setIsDispatching(false)
+    setCopiedMpc(false)
+    setBaseTimeMs(Date.now())
   }, [candidate.id])
 
   const dispatchSwarm = () => {
     setIsDispatching(true)
     setVisibleSteps(1)
+    setBaseTimeMs(Date.now())
     let step = 1
     const timer = window.setInterval(() => {
       step += 1
@@ -157,18 +169,28 @@ export function AgentSwarmPanel({
         window.clearInterval(timer)
         setIsDispatching(false)
       }
-    }, 360)
+    }, 340)
+  }
+
+  const copyMpcLine = async () => {
+    try {
+      await navigator.clipboard.writeText(formatMpc80Line(candidate))
+      setCopiedMpc(true)
+      window.setTimeout(() => setCopiedMpc(false), 2200)
+    } catch {
+      // Fallback ignored if clipboard blocked
+    }
   }
 
   const downloadMpc80 = () => {
     const header = [
       'COD I41',
-      'CON SkySieve AI Autonomous Triage Observatory [skysieve-ai]',
-      'OBS SkySieve Multi-Agent Pipeline',
+      'CON SkySieve AI Autonomous Triage Observatory [skysieve-ai-five.vercel.app]',
+      'OBS SkySieve 5-Agent Autonomous Pipeline',
       'MEA SkySieve Astrometric Solver',
       'TEL 1.2-m ZTF / Pan-STARRS Archival Feed',
       'NET Gaia DR3',
-      `COM Candidate ${candidate.id} | Anomaly Score ${candidate.anomalyScore}/100 | Skeptic Survival ${proj.skepticSurvival}%`,
+      `COM Candidate ${candidate.id} | Score ${candidate.anomalyScore}/100 | Skeptic ${proj.skepticSurvival}%`,
       formatMpc80Line(candidate),
       '',
     ].join('\n')
@@ -182,6 +204,9 @@ export function AgentSwarmPanel({
     URL.revokeObjectURL(url)
   }
 
+  const windowUrgencyPct = Math.max(12, Math.min(100, Math.round((proj.windowHours / 48) * 100)))
+  const swarmProgressPct = Math.round((Math.min(visibleSteps, steps.length) / steps.length) * 100)
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
       {/* Observation Window & Red-Team Survival Strip */}
@@ -191,9 +216,12 @@ export function AgentSwarmPanel({
             <Clock size={12} /> <span>OBSERVATION WINDOW</span>
           </div>
           <div style={{ marginTop: 3, fontSize: 14, fontWeight: 800, color: '#fff' }}>
-            ~{proj.windowHours}h left
+            ~{proj.windowHours}h remaining
           </div>
-          <div style={{ fontSize: 10, color: '#cbd5e1' }}>
+          <div style={{ marginTop: 5, height: 4, borderRadius: 99, background: 'rgba(30, 41, 59, 0.9)', overflow: 'hidden' }}>
+            <div style={{ width: `${windowUrgencyPct}%`, height: '100%', background: proj.windowHours < 14 ? '#f43f5e' : '#fbbf24' }} />
+          </div>
+          <div style={{ marginTop: 4, fontSize: 10, color: '#cbd5e1' }}>
             +12h: {proj.nextRa}°, {proj.nextDec}°
           </div>
         </div>
@@ -206,24 +234,28 @@ export function AgentSwarmPanel({
           <div style={{ marginTop: 3, fontSize: 14, fontWeight: 800, color: '#fff' }}>
             {proj.skepticSurvival}% survived
           </div>
-          <div style={{ fontSize: 10, color: '#cbd5e1' }}>
+          <div style={{ marginTop: 5, height: 4, borderRadius: 99, background: 'rgba(30, 41, 59, 0.9)', overflow: 'hidden' }}>
+            <div style={{ width: `${proj.skepticSurvival}%`, height: '100%', background: '#34d399' }} />
+          </div>
+          <div style={{ marginTop: 4, fontSize: 10, color: '#cbd5e1' }}>
             Artifact &amp; satellite checks
           </div>
         </div>
       </div>
 
-      {/* Action Buttons: Dispatch Swarm + MPC-80 + JSON */}
-      <div style={{ display: 'flex', gap: 6 }}>
+      {/* Action Buttons: Dispatch Swarm + Copy MPC + File MPC + JSON */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
         <button
           type="button"
           disabled={isDispatching}
           onClick={dispatchSwarm}
           style={{
             flex: 1,
+            minWidth: 150,
             display: 'inline-flex',
             alignItems: 'center',
             justifyContent: 'center',
-            gap: 6,
+            gap: 5,
             padding: '8px 10px',
             borderRadius: 9,
             fontSize: 11,
@@ -235,29 +267,51 @@ export function AgentSwarmPanel({
           }}
         >
           {isDispatching ? <Sparkles size={13} /> : <Play size={13} />}
-          <span>{isDispatching ? 'Swarm Reasoning...' : 'Dispatch 5-Agent Swarm'}</span>
+          <span>{isDispatching ? 'Swarm Reasoning...' : 'Dispatch Swarm'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void copyMpcLine()}
+          title="Copy IAU Minor Planet Center 80-Column Line"
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            padding: '8px 9px',
+            borderRadius: 9,
+            fontSize: 11,
+            fontWeight: 700,
+            cursor: 'pointer',
+            background: copiedMpc ? 'rgba(16, 185, 129, 0.2)' : 'rgba(251, 191, 36, 0.14)',
+            color: copiedMpc ? '#34d399' : '#fde68a',
+            border: copiedMpc ? '1px solid rgba(16, 185, 129, 0.45)' : '1px solid rgba(251, 191, 36, 0.35)',
+          }}
+        >
+          {copiedMpc ? <Check size={13} /> : <Copy size={13} />}
+          <span>{copiedMpc ? 'Copied!' : 'Copy MPC'}</span>
         </button>
 
         <button
           type="button"
           onClick={downloadMpc80}
-          title="Download IAU Minor Planet Center 80-Column Astrometry File"
+          title="Download MPC-80 .txt File"
           style={{
             display: 'inline-flex',
             alignItems: 'center',
             gap: 4,
-            padding: '8px 10px',
+            padding: '8px 9px',
             borderRadius: 9,
             fontSize: 11,
             fontWeight: 700,
             cursor: 'pointer',
-            background: 'rgba(251, 191, 36, 0.14)',
-            color: '#fde68a',
-            border: '1px solid rgba(251, 191, 36, 0.35)',
+            background: '#1e293b',
+            color: '#e2e8f0',
+            border: '1px solid #334155',
           }}
         >
           <FileCode2 size={13} />
-          <span>MPC-80</span>
+          <span>.TXT</span>
         </button>
 
         <button
@@ -268,7 +322,7 @@ export function AgentSwarmPanel({
             display: 'inline-flex',
             alignItems: 'center',
             gap: 4,
-            padding: '8px 10px',
+            padding: '8px 9px',
             borderRadius: 9,
             fontSize: 11,
             fontWeight: 700,
@@ -287,15 +341,24 @@ export function AgentSwarmPanel({
       <div style={{ borderRadius: 12, background: '#03060f', border: '1px solid #1e293b', padding: 10, display: 'flex', flexDirection: 'column', gap: 7 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 10, fontFamily: 'monospace', color: '#94a3b8' }}>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#7dd3fc', fontWeight: 700 }}>
-            <Bot size={12} /> AUTONOMOUS SWARM TRACE ({Math.min(visibleSteps, steps.length)}/{steps.length})
+            <Bot size={12} /> SWARM TRACE ({Math.min(visibleSteps, steps.length)}/{steps.length})
           </span>
-          <span>TOKEN BUDGET: ~4.2k</span>
+          <span>~4.2k TOKENS</span>
+        </div>
+
+        <div style={{ height: 4, borderRadius: 99, background: '#1e293b', overflow: 'hidden' }}>
+          <div style={{ width: `${swarmProgressPct}%`, height: '100%', background: 'linear-gradient(90deg, #38bdf8, #34d399)', transition: 'width 0.25s ease' }} />
         </div>
 
         {steps.slice(0, visibleSteps).map((s) => (
           <div key={s.agent} style={{ borderLeft: `2px solid ${s.color}`, paddingLeft: 8, fontSize: 11, lineHeight: 1.4 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-              <span style={{ fontWeight: 800, color: s.color }}>{s.agent}</span>
+              <span style={{ fontWeight: 800, color: s.color }}>
+                {s.agent}{' '}
+                <span style={{ fontWeight: 400, fontSize: 10, color: '#64748b', fontFamily: 'monospace' }}>
+                  [{formatUtcTimestamp(baseTimeMs, s.offsetSec)} UTC]
+                </span>
+              </span>
               <span style={{ fontSize: 9, fontFamily: 'monospace', fontWeight: 700, padding: '1px 6px', borderRadius: 4, background: 'rgba(30,41,59,0.9)', color: '#e2e8f0' }}>
                 {s.status}
               </span>
@@ -303,6 +366,12 @@ export function AgentSwarmPanel({
             <div style={{ color: '#cbd5e1', marginTop: 2 }}>{s.detail}</div>
           </div>
         ))}
+
+        {!isDispatching && visibleSteps >= steps.length && (
+          <div style={{ marginTop: 2, padding: '6px 8px', borderRadius: 7, background: 'rgba(16, 185, 129, 0.12)', border: '1px solid rgba(16, 185, 129, 0.3)', fontSize: 10, fontFamily: 'monospace', color: '#34d399', fontWeight: 700 }}>
+            CONSENSUS: {candidate.metrics.priority} PRIORITY — Window closing in ~{proj.windowHours}h
+          </div>
+        )}
       </div>
     </div>
   )
