@@ -154,7 +154,6 @@ export function AgentSwarmPanel({
       },
     ]
   }, [candidate, proj])
-tsx
   useEffect(() => {
     setIsDispatching(true)
     setVisibleSteps(1)
