@@ -3,7 +3,10 @@ import {
   Activity,
   AlertTriangle,
   BookOpen,
+  Check,
+  Clock,
   Compass,
+  Copy,
   Cpu,
   Crosshair,
   Database,
@@ -60,7 +63,7 @@ interface ScanResponse {
   candidates: SkyCandidate[]
 }
 
-type SpectrumBand = 'optical' | 'infrared' | 'uv'
+type SpectrumBand = 'optical' | 'infrared' | 'uv' | 'difference' | 'blink'
 
 const SPECTRUM_CONFIG: Record<
   SpectrumBand,
@@ -87,6 +90,20 @@ const SPECTRUM_CONFIG: Record<
     hipsId: 'CDS%2FP%2FGALEXGR6_7%2Fcolor',
     accent: '#c084fc',
   },
+  difference: {
+    label: 'Difference · Residual',
+    short: 'Diff',
+    surveyLabel: 'TRANSIENT RESIDUAL SUBTRACTION',
+    hipsId: 'CDS%2FP%2FDSS2%2Fcolor',
+    accent: '#f43f5e',
+  },
+  blink: {
+    label: 'Blink Comparator · Optical/IR',
+    short: 'Blink',
+    surveyLabel: 'EPOCH BLINK (DSS2 ↔ 2MASS)',
+    hipsId: 'CDS%2FP%2FDSS2%2Fcolor',
+    accent: '#34d399',
+  },
 }
 
 const GRANT_TIERS = [
@@ -103,10 +120,11 @@ const CONSTELLATIONS: Array<{ name: string; stars: Array<[number, number]> }> = 
   { name: 'Scorpius', stars: [[241.4, -19.8], [247.4, -26.4], [252.5, -34.3], [263.4, -37.1], [264.3, -43.0]] },
   { name: 'Cygnus', stars: [[310.4, 45.3], [305.6, 40.3], [292.7, 27.9], [296.2, 45.1], [311.6, 33.9]] },
 ]
-
-function buildCutoutUrl(ra: number, dec: number, band: SpectrumBand = 'optical'): string {
+function buildCutoutUrl(ra: number, dec: number, band: SpectrumBand = 'optical', blinkPhase = false): string {
   const host = ['alasky', 'cds', 'unistra', 'fr'].join('.')
-  const hips = SPECTRUM_CONFIG[band].hipsId
+  const effectiveBand: SpectrumBand =
+    band === 'blink' ? (blinkPhase ? 'infrared' : 'optical') : band === 'difference' ? 'optical' : band
+  const hips = SPECTRUM_CONFIG[effectiveBand].hipsId
   return `https://${host}/hips-image-services/hips2fits?hips=${hips}&ra=${ra}&dec=${dec}&fov=0.18&width=420&height=260&format=jpg`
 }
 
@@ -180,6 +198,7 @@ function playCosmicPing(
     // Ignore autoplay restriction
   }
 }
+
 function SkyDomeCanvas({
   candidates,
   selectedId,
@@ -225,7 +244,6 @@ function SkyDomeCanvas({
     }
     return stars
   }, [])
-
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
@@ -330,6 +348,7 @@ function SkyDomeCanvas({
       }
       ctx.stroke()
       ctx.restore()
+
       ctx.strokeStyle = 'rgba(125, 211, 252, 0.25)'
       ctx.fillStyle = 'rgba(125, 211, 252, 0.45)'
       ctx.font = '10px ui-sans-serif, system-ui, sans-serif'
@@ -361,18 +380,29 @@ function SkyDomeCanvas({
         else ctx.lineTo(p.x, p.y)
       }
       ctx.stroke()
-
       const pulse = (Math.sin(elapsed * 3.6) + 1) / 2
       for (const c of candidates) {
         const pt = projectAitoff(c.ra, c.dec, w, h, centerRa, zoom)
         const isSelected = c.id === selectedId
         const isHovered = c.id === hoveredId
-        const color =
-          c.metrics.priority === 'HIGH'
-            ? '#fbbf24'
-            : c.archive === 'NASA JPL Scout'
-              ? '#34d399'
-              : '#38bdf8'
+        const isHigh = c.metrics.priority === 'HIGH'
+        const color = isHigh
+          ? '#fbbf24'
+          : c.archive === 'NASA JPL Scout'
+            ? '#34d399'
+            : '#38bdf8'
+
+        if (isHigh) {
+          const glowRadius = 18 + pulse * 10
+          const glow = ctx.createRadialGradient(pt.x, pt.y, 1, pt.x, pt.y, glowRadius)
+          glow.addColorStop(0, 'rgba(251, 191, 36, 0.55)')
+          glow.addColorStop(0.5, 'rgba(245, 158, 11, 0.2)')
+          glow.addColorStop(1, 'rgba(251, 191, 36, 0)')
+          ctx.fillStyle = glow
+          ctx.beginPath()
+          ctx.arc(pt.x, pt.y, glowRadius, 0, Math.PI * 2)
+          ctx.fill()
+        }
 
         const proj = computeOrbitProjection(c)
         const nextPt = projectAitoff(proj.nextRa, proj.nextDec, w, h, centerRa, zoom)
@@ -461,6 +491,7 @@ function SkyDomeCanvas({
     }
     return best
   }
+
   return (
     <div
       style={{
@@ -666,18 +697,37 @@ export default function App() {
   const [loading, setLoading] = useState(true)
   const [mode, setMode] = useState<'all' | 'nasa' | 'ztf'>('all')
   const [onlyUncatalogued, setOnlyUncatalogued] = useState(false)
+  const [onlyUrgentWindow, setOnlyUrgentWindow] = useState(false)
   const [grantUsd, setGrantUsd] = useState<number>(1500)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [dispatchNonce, setDispatchNonce] = useState<number>(0)
+  const [copiedCoordId, setCopiedCoordId] = useState<string | null>(null)
   const [spectrum, setSpectrum] = useState<SpectrumBand>('optical')
+  const [blinkPhase, setBlinkPhase] = useState<boolean>(false)
   const [cutoutFailed, setCutoutFailed] = useState(false)
   const [sonarEnabled, setSonarEnabled] = useState(false)
   const [overnightSim, setOvernightSim] = useState<{ running: boolean; progress: number } | null>(null)
   const audioCtxRef = useRef<AudioContext | null>(null)
+  const swarmAsideRef = useRef<HTMLElement | null>(null)
 
-  const handleSelectCandidate = (item: SkyCandidate) => {
+  const handleSelectCandidate = (item: SkyCandidate, scrollToSwarm = false) => {
     setSelectedId(item.id)
+    setDispatchNonce((n) => n + 1)
     if (sonarEnabled) {
       playCosmicPing(audioCtxRef, item.anomalyScore, false)
+    }
+    if (scrollToSwarm && swarmAsideRef.current) {
+      swarmAsideRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    }
+  }
+
+  const copyCoordinates = async (item: SkyCandidate) => {
+    try {
+      await navigator.clipboard.writeText(`${item.ra.toFixed(5)}, ${item.dec.toFixed(5)}`)
+      setCopiedCoordId(item.id)
+      window.setTimeout(() => setCopiedCoordId(null), 2000)
+    } catch {
+      // Ignore if clipboard blocked
     }
   }
 
@@ -690,6 +740,7 @@ export default function App() {
         setData(json)
         if (json.candidates.length > 0) {
           setSelectedId(json.candidates[0].id)
+          setDispatchNonce((n) => n + 1)
           if (sonarEnabled) {
             playCosmicPing(audioCtxRef, json.candidates[0].anomalyScore, true)
           }
@@ -704,7 +755,22 @@ export default function App() {
     void runScan('all')
   }, [])
 
-  const candidates = (data?.candidates ?? []).filter((c) => (!onlyUncatalogued ? true : c.isUncatalogued))
+  useEffect(() => {
+    if (spectrum !== 'blink') {
+      setBlinkPhase(false)
+      return
+    }
+    const timer = window.setInterval(() => {
+      setBlinkPhase((p) => !p)
+    }, 850)
+    return () => window.clearInterval(timer)
+  }, [spectrum])
+
+  const candidates = (data?.candidates ?? []).filter((c) => {
+    if (onlyUncatalogued && !c.isUncatalogued) return false
+    if (onlyUrgentWindow && computeOrbitProjection(c).windowHours >= 12) return false
+    return true
+  })
   const selected = candidates.find((c) => c.id === selectedId) ?? candidates[0] ?? null
 
   useEffect(() => {
@@ -755,7 +821,6 @@ export default function App() {
   const projectedAnomalies = Math.round(projectedObjects * 0.018)
   const activeTier = GRANT_TIERS.find((t) => t.usd === grantUsd) ?? GRANT_TIERS[1]
   const activeSpectrum = SPECTRUM_CONFIG[spectrum]
-
   return (
     <div style={{ minHeight: '100vh', color: '#f1f5f9' }}>
       <header
@@ -846,6 +911,7 @@ export default function App() {
               {sonarEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
               <span>Sonar {sonarEnabled ? 'ON' : 'OFF'}</span>
             </button>
+
             {(['all', 'nasa', 'ztf'] as const).map((m) => (
               <button
                 key={m}
@@ -910,7 +976,7 @@ export default function App() {
             selectedId={selected?.id ?? null}
             onSelect={(id) => {
               const found = candidates.find((c) => c.id === id)
-              if (found) handleSelectCandidate(found)
+              if (found) handleSelectCandidate(found, true)
               else setSelectedId(id)
             }}
           />
@@ -942,7 +1008,6 @@ export default function App() {
             <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#c084fc' }}>${costPer1k.toFixed(2)}</div>
           </div>
         </section>
-
         <section
           style={{
             borderRadius: 18,
@@ -1047,41 +1112,68 @@ export default function App() {
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#cbd5e1' }}>
                 <Radar size={15} color="#38bdf8" /> <span>Triaged Detections ({candidates.length})</span>
               </div>
-              <button
-                type="button"
-                onClick={() => setOnlyUncatalogued((v) => !v)}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  padding: '5px 10px',
-                  borderRadius: 8,
-                  fontSize: 11,
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  background: onlyUncatalogued ? 'rgba(16, 185, 129, 0.2)' : '#1e293b',
-                  color: onlyUncatalogued ? '#34d399' : '#94a3b8',
-                  border: '1px solid rgba(148, 163, 184, 0.25)',
-                }}
-              >
-                <Filter size={12} /> <span>Uncatalogued Only</span>
-              </button>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                <button
+                  type="button"
+                  onClick={() => setOnlyUrgentWindow((v) => !v)}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    padding: '5px 9px',
+                    borderRadius: 8,
+                    fontSize: 11,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    background: onlyUrgentWindow ? 'rgba(244, 63, 94, 0.2)' : '#1e293b',
+                    color: onlyUrgentWindow ? '#fda4af' : '#94a3b8',
+                    border: onlyUrgentWindow ? '1px solid rgba(244, 63, 94, 0.45)' : '1px solid rgba(148, 163, 184, 0.25)',
+                  }}
+                >
+                  <Clock size={12} /> <span>Window &lt; 12h</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOnlyUncatalogued((v) => !v)}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    padding: '5px 10px',
+                    borderRadius: 8,
+                    fontSize: 11,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    background: onlyUncatalogued ? 'rgba(16, 185, 129, 0.2)' : '#1e293b',
+                    color: onlyUncatalogued ? '#34d399' : '#94a3b8',
+                    border: '1px solid rgba(148, 163, 184, 0.25)',
+                  }}
+                >
+                  <Filter size={12} /> <span>Uncatalogued Only</span>
+                </button>
+              </div>
             </div>
-
             {loading ? (
               <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15,23,42,0.5)', padding: 48, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
                 <Loader2 size={18} style={{ display: 'inline', marginRight: 8 }} /> Querying live ZTF &amp; NASA NEO archives...
               </div>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 740, overflowY: 'auto', paddingRight: 4 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 780, overflowY: 'auto', paddingRight: 4 }}>
                 {candidates.map((item) => {
                   const active = selected?.id === item.id
                   const proj = computeOrbitProjection(item)
+                  const isCritical = proj.windowHours < 12
+                  const windowPct = Math.max(10, Math.min(100, Math.round((proj.windowHours / 48) * 100)))
+                  const isCopied = copiedCoordId === item.id
                   return (
-                    <button
+                    <div
                       key={item.id}
-                      type="button"
-                      onClick={() => handleSelectCandidate(item)}
+                      onClick={() => handleSelectCandidate(item, true)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') handleSelectCandidate(item, true)
+                      }}
                       style={{
                         width: '100%',
                         textAlign: 'left',
@@ -1093,7 +1185,7 @@ export default function App() {
                       }}
                     >
                       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
                           <span style={{ fontFamily: 'monospace', fontSize: 14, fontWeight: 800, color: '#fff' }}>{item.id}</span>
                           <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 7px', borderRadius: 6, background: '#1e293b', color: '#cbd5e1' }}>{item.archive}</span>
                           <span
@@ -1108,24 +1200,88 @@ export default function App() {
                           >
                             Score {item.anomalyScore}/100
                           </span>
-                          <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 6px', borderRadius: 6, background: 'rgba(244, 114, 182, 0.14)', color: '#f9a8d4' }}>
-                            ~{proj.windowHours}h window
+                          <span
+                            style={{
+                              fontSize: 10,
+                              fontWeight: 800,
+                              padding: '2px 6px',
+                              borderRadius: 6,
+                              background: isCritical ? 'rgba(244, 63, 94, 0.22)' : 'rgba(244, 114, 182, 0.14)',
+                              color: isCritical ? '#fda4af' : '#f9a8d4',
+                              border: isCritical ? '1px solid rgba(244, 63, 94, 0.4)' : 'none',
+                            }}
+                          >
+                            {isCritical ? 'URGENT · ' : ''}~{proj.windowHours}h window
                           </span>
                         </div>
                         <span style={{ fontFamily: 'monospace', fontSize: 11, color: '#94a3b8' }}>
                           RA {item.ra}° · Dec {item.dec}°
                         </span>
                       </div>
+
+                      <div style={{ marginTop: 7, height: 3, borderRadius: 99, background: 'rgba(30, 41, 59, 0.9)', overflow: 'hidden' }}>
+                        <div style={{ width: `${windowPct}%`, height: '100%', background: isCritical ? '#f43f5e' : '#38bdf8' }} />
+                      </div>
+
                       <p style={{ margin: '8px 0 0', fontSize: 12, lineHeight: 1.5, color: '#cbd5e1' }}>
                         {item.agentSummary}
                       </p>
-                    </button>
+
+                      <div style={{ marginTop: 10, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            handleSelectCandidate(item, true)
+                          }}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            padding: '5px 9px',
+                            borderRadius: 7,
+                            fontSize: 10,
+                            fontWeight: 800,
+                            cursor: 'pointer',
+                            background: 'rgba(16, 185, 129, 0.16)',
+                            color: '#6ee7b7',
+                            border: '1px solid rgba(16, 185, 129, 0.38)',
+                          }}
+                        >
+                          <Play size={11} />
+                          <span>Dispatch Swarm</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void copyCoordinates(item)
+                          }}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            padding: '5px 9px',
+                            borderRadius: 7,
+                            fontSize: 10,
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                            background: isCopied ? 'rgba(56, 189, 248, 0.2)' : '#1e293b',
+                            color: isCopied ? '#7dd3fc' : '#cbd5e1',
+                            border: '1px solid #334155',
+                          }}
+                        >
+                          {isCopied ? <Check size={11} /> : <Copy size={11} />}
+                          <span>{isCopied ? 'Copied RA/Dec' : 'Copy Coordinates'}</span>
+                        </button>
+                      </div>
+                    </div>
                   )
                 })}
               </div>
             )}
           </div>
-          <aside style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <aside ref={swarmAsideRef} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#cbd5e1' }}>
               <Eye size={15} color="#38bdf8" /> <span>Multi-Spectrum Cutout &amp; Autonomous Swarm</span>
             </div>
@@ -1139,8 +1295,8 @@ export default function App() {
                   </span>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
-                  {(['optical', 'infrared', 'uv'] as const).map((band) => {
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 4 }}>
+                  {(['optical', 'infrared', 'uv', 'difference', 'blink'] as const).map((band) => {
                     const cfg = SPECTRUM_CONFIG[band]
                     const isActive = spectrum === band
                     return (
@@ -1149,9 +1305,9 @@ export default function App() {
                         type="button"
                         onClick={() => setSpectrum(band)}
                         style={{
-                          padding: '6px 8px',
+                          padding: '6px 4px',
                           borderRadius: 8,
-                          fontSize: 11,
+                          fontSize: 10,
                           fontWeight: 800,
                           cursor: 'pointer',
                           background: isActive ? 'rgba(15, 23, 42, 0.95)' : 'rgba(30, 41, 59, 0.55)',
@@ -1168,10 +1324,16 @@ export default function App() {
                 <div style={{ position: 'relative', height: 185, borderRadius: 12, overflow: 'hidden', background: '#03060f', border: '1px solid #1e293b' }}>
                   {!cutoutFailed ? (
                     <img
-                      src={buildCutoutUrl(selected.ra, selected.dec, spectrum)}
+                      src={buildCutoutUrl(selected.ra, selected.dec, spectrum, blinkPhase)}
                       alt={`${activeSpectrum.label} sky cutout at RA ${selected.ra}, Dec ${selected.dec}`}
                       onError={() => setCutoutFailed(true)}
-                      style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                      style={{
+                        width: '100%',
+                        height: '100%',
+                        objectFit: 'cover',
+                        display: 'block',
+                        filter: spectrum === 'difference' ? 'invert(1) contrast(1.65) hue-rotate(180deg)' : 'none',
+                      }}
                     />
                   ) : (
                     <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 4, color: '#64748b', fontSize: 12, padding: 12, textAlign: 'center' }}>
@@ -1183,14 +1345,16 @@ export default function App() {
                     <Crosshair size={34} color={activeSpectrum.accent} />
                   </div>
                   <div style={{ position: 'absolute', bottom: 8, left: 8, right: 8, display: 'flex', justifyContent: 'space-between', fontSize: 10, fontFamily: 'monospace', background: 'rgba(2, 6, 23, 0.82)', padding: '4px 8px', borderRadius: 6, color: '#e2e8f0' }}>
-                    <span style={{ color: activeSpectrum.accent }}>{activeSpectrum.surveyLabel} (0.18°)</span>
+                    <span style={{ color: activeSpectrum.accent }}>
+                      {spectrum === 'blink' ? `BLINK: ${blinkPhase ? '2MASS IR' : 'DSS2 OPTICAL'}` : `${activeSpectrum.surveyLabel} (0.18°)`}
+                    </span>
                     <span>{selected.ra}°, {selected.dec}°</span>
                   </div>
                 </div>
 
                 <LightCurveChart candidate={selected} />
 
-                <AgentSwarmPanel candidate={selected} onExportJson={exportDossier} />
+                <AgentSwarmPanel candidate={selected} dispatchNonce={dispatchNonce} onExportJson={exportDossier} />
 
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 7, marginTop: 2 }}>
                   <a
