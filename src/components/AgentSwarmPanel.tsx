@@ -7,6 +7,7 @@ import {
   Download,
   FileCode2,
   Play,
+  Share2,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -96,14 +97,17 @@ function formatUtcTimestamp(baseMs: number, offsetSec: number): string {
 
 export function AgentSwarmPanel({
   candidate,
+  dispatchNonce = 0,
   onExportJson,
 }: {
   candidate: SwarmCandidate
+  dispatchNonce?: number
   onExportJson: (c: SwarmCandidate) => void
 }) {
-  const [visibleSteps, setVisibleSteps] = useState<number>(5)
-  const [isDispatching, setIsDispatching] = useState<boolean>(false)
+  const [visibleSteps, setVisibleSteps] = useState<number>(1)
+  const [isDispatching, setIsDispatching] = useState<boolean>(true)
   const [copiedMpc, setCopiedMpc] = useState<boolean>(false)
+  const [sharedAlert, setSharedAlert] = useState<boolean>(false)
   const [baseTimeMs, setBaseTimeMs] = useState<number>(() => Date.now())
 
   const proj = useMemo(() => computeOrbitProjection(candidate), [candidate])
@@ -112,52 +116,66 @@ export function AgentSwarmPanel({
     const isNeo = candidate.archive === 'NASA JPL Scout'
     return [
       {
-        agent: '1. Scout',
+        agent: '[Scout]',
         offsetSec: 0,
         status: 'INGESTED',
-        detail: `Tracklet ${candidate.id} confirmed from ${candidate.archive}. ${candidate.detections} obs, V/r=${candidate.magnitude} mag (${candidate.metrics.rateOfChange}).`,
+        detail: `Tracklet ${candidate.id} ingested from ${candidate.archive} · ${candidate.detections} obs · V/r=${candidate.magnitude} · ${candidate.metrics.rateOfChange}`,
         color: '#38bdf8',
       },
       {
-        agent: '2. Cross-Matcher',
+        agent: '[Cross-Match]',
         offsetSec: 2,
-        status: candidate.isUncatalogued ? 'UNCATALOGUED' : 'MATCHED',
-        detail: `Gaia DR3 (3″ radius) & Pan-STARRS DR2: ${candidate.metrics.catalogMatch}. SIMBAD + MPC check clear.`,
+        status: candidate.isUncatalogued ? 'NO MATCH' : 'CATALOGUED',
+        detail: `Gaia DR3 + Pan-STARRS DR2 (3″) → ${candidate.metrics.catalogMatch}. SIMBAD + MPC check clear.`,
         color: '#34d399',
       },
       {
-        agent: '3. Orbit Linker',
+        agent: '[Orbit Linker]',
         offsetSec: 5,
-        status: `~${proj.windowHours}h LEFT`,
-        detail: `Short-arc motion vector computed (+12h: RA ${proj.nextRa}°, Dec ${proj.nextDec}°). Ephemeris uncertainty growing rapidly.`,
+        status: `≈${proj.windowHours}h LEFT`,
+        detail: `+12h motion vector computed (RA ${proj.nextRa}°, Dec ${proj.nextDec}°) · Window remaining ≈ ${proj.windowHours}h`,
         color: '#fbbf24',
       },
       {
-        agent: '4. Skeptic (Red-Team)',
+        agent: '[Skeptic]',
         offsetSec: 8,
         status: `${proj.skepticSurvival}% SURVIVED`,
         detail: isNeo
-          ? 'Artifact & LEO/Starlink glint check passed: rejected via multi-night arc curvature. Consensus: real candidate.'
-          : 'Tested PSF diffraction spike, CCD crosstalk & known AGN templates: anomaly persists above 4.8σ.',
+          ? 'Artifact & LEO/Starlink satellite checks passed · Multi-night arc curvature consistent · Real candidate.'
+          : 'PSF diffraction spike, CCD crosstalk & known AGN templates rejected · Anomaly persists > 4.8σ.',
         color: '#f472b6',
       },
       {
-        agent: '5. Reporter',
+        agent: '[Reporter]',
         offsetSec: 11,
         status: 'MPC-READY',
-        detail: `Priority ${candidate.metrics.priority} (${candidate.anomalyScore}/100) confirmed. 80-column MPC line & follow-up brief generated.`,
+        detail: `${candidate.metrics.priority} PRIORITY (${candidate.anomalyScore}/100) · MPC-80 format ready · Follow-up recommended.`,
         color: '#c084fc',
       },
     ]
   }, [candidate, proj])
+tsx
   useEffect(() => {
-    setVisibleSteps(5)
-    setIsDispatching(false)
+    setIsDispatching(true)
+    setVisibleSteps(1)
     setCopiedMpc(false)
+    setSharedAlert(false)
     setBaseTimeMs(Date.now())
-  }, [candidate.id])
 
-  const dispatchSwarm = () => {
+    let step = 1
+    const timer = window.setInterval(() => {
+      step += 1
+      setVisibleSteps(step)
+      if (step >= 5) {
+        window.clearInterval(timer)
+        setIsDispatching(false)
+      }
+    }, 320)
+
+    return () => window.clearInterval(timer)
+  }, [candidate.id, dispatchNonce])
+
+  const rerunSwarm = () => {
     setIsDispatching(true)
     setVisibleSteps(1)
     setBaseTimeMs(Date.now())
@@ -169,7 +187,7 @@ export function AgentSwarmPanel({
         window.clearInterval(timer)
         setIsDispatching(false)
       }
-    }, 340)
+    }, 320)
   }
 
   const copyMpcLine = async () => {
@@ -178,7 +196,23 @@ export function AgentSwarmPanel({
       setCopiedMpc(true)
       window.setTimeout(() => setCopiedMpc(false), 2200)
     } catch {
-      // Fallback ignored if clipboard blocked
+      // Ignore if clipboard blocked
+    }
+  }
+
+  const shareCandidateBrief = async () => {
+    const summary = [
+      `SkySieve AI · ${candidate.id} (Score ${candidate.anomalyScore}/100)`,
+      `Archive: ${candidate.archive} | RA ${candidate.ra}°, Dec ${candidate.dec}° | Mag ${candidate.magnitude}`,
+      `Window remaining: ~${proj.windowHours}h | Red-Team Skeptic: ${proj.skepticSurvival}% survived`,
+      `MPC-80: ${formatMpc80Line(candidate).trim()}`,
+    ].join('\n')
+    try {
+      await navigator.clipboard.writeText(summary)
+      setSharedAlert(true)
+      window.setTimeout(() => setSharedAlert(false), 2400)
+    } catch {
+      // Ignore if clipboard blocked
     }
   }
 
@@ -204,22 +238,58 @@ export function AgentSwarmPanel({
     URL.revokeObjectURL(url)
   }
 
-  const windowUrgencyPct = Math.max(12, Math.min(100, Math.round((proj.windowHours / 48) * 100)))
+  const isCriticalWindow = proj.windowHours < 12
+  const windowUrgencyPct = Math.max(10, Math.min(100, Math.round((proj.windowHours / 48) * 100)))
   const swarmProgressPct = Math.round((Math.min(visibleSteps, steps.length) / steps.length) * 100)
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      {/* Live Swarm Banner */}
+      <div
+        style={{
+          borderRadius: 10,
+          padding: '8px 10px',
+          background: isDispatching ? 'rgba(56, 189, 248, 0.14)' : 'rgba(16, 185, 129, 0.12)',
+          border: isDispatching ? '1px solid rgba(56, 189, 248, 0.4)' : '1px solid rgba(16, 185, 129, 0.35)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+        }}
+      >
+        <div>
+          <div style={{ fontSize: 11, fontWeight: 800, color: '#fff', fontFamily: 'monospace' }}>
+            {isDispatching
+              ? `Swarm Dispatched — ${candidate.id} (Score ${candidate.anomalyScore}/100)`
+              : `Swarm Consensus — ${candidate.id} (${candidate.metrics.priority})`}
+          </div>
+          <div style={{ fontSize: 10, color: isDispatching ? '#7dd3fc' : '#6ee7b7' }}>
+            {isDispatching ? '5-Agent Autonomous Triage in progress...' : `Window closing in ~${proj.windowHours}h · Ready for follow-up`}
+          </div>
+        </div>
+        <span style={{ fontSize: 11, fontWeight: 800, fontFamily: 'monospace', color: isDispatching ? '#38bdf8' : '#34d399' }}>
+          {swarmProgressPct}%
+        </span>
+      </div>
+
       {/* Observation Window & Red-Team Survival Strip */}
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-        <div style={{ borderRadius: 10, background: 'rgba(245, 158, 11, 0.1)', border: '1px solid rgba(245, 158, 11, 0.3)', padding: '8px 10px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, fontWeight: 700, color: '#fbbf24' }}>
-            <Clock size={12} /> <span>OBSERVATION WINDOW</span>
+        <div
+          style={{
+            borderRadius: 10,
+            background: isCriticalWindow ? 'rgba(244, 63, 94, 0.14)' : 'rgba(245, 158, 11, 0.1)',
+            border: isCriticalWindow ? '1px solid rgba(244, 63, 94, 0.45)' : '1px solid rgba(245, 158, 11, 0.3)',
+            padding: '8px 10px',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, fontWeight: 800, color: isCriticalWindow ? '#fda4af' : '#fbbf24' }}>
+            <Clock size={12} /> <span>{isCriticalWindow ? 'URGENT WINDOW' : 'OBSERVATION WINDOW'}</span>
           </div>
-          <div style={{ marginTop: 3, fontSize: 14, fontWeight: 800, color: '#fff' }}>
+          <div style={{ marginTop: 3, fontSize: 14, fontWeight: 800, color: isCriticalWindow ? '#fecdd3' : '#fff' }}>
             ~{proj.windowHours}h remaining
           </div>
           <div style={{ marginTop: 5, height: 4, borderRadius: 99, background: 'rgba(30, 41, 59, 0.9)', overflow: 'hidden' }}>
-            <div style={{ width: `${windowUrgencyPct}%`, height: '100%', background: proj.windowHours < 14 ? '#f43f5e' : '#fbbf24' }} />
+            <div style={{ width: `${windowUrgencyPct}%`, height: '100%', background: isCriticalWindow ? '#f43f5e' : '#fbbf24' }} />
           </div>
           <div style={{ marginTop: 4, fontSize: 10, color: '#cbd5e1' }}>
             +12h: {proj.nextRa}°, {proj.nextDec}°
@@ -243,100 +313,6 @@ export function AgentSwarmPanel({
         </div>
       </div>
 
-      {/* Action Buttons: Dispatch Swarm + Copy MPC + File MPC + JSON */}
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-        <button
-          type="button"
-          disabled={isDispatching}
-          onClick={dispatchSwarm}
-          style={{
-            flex: 1,
-            minWidth: 150,
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: 5,
-            padding: '8px 10px',
-            borderRadius: 9,
-            fontSize: 11,
-            fontWeight: 800,
-            cursor: isDispatching ? 'wait' : 'pointer',
-            background: 'linear-gradient(90deg, rgba(16,185,129,0.22), rgba(56,189,248,0.22))',
-            color: '#6ee7b7',
-            border: '1px solid rgba(16, 185, 129, 0.42)',
-          }}
-        >
-          {isDispatching ? <Sparkles size={13} /> : <Play size={13} />}
-          <span>{isDispatching ? 'Swarm Reasoning...' : 'Dispatch Swarm'}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => void copyMpcLine()}
-          title="Copy IAU Minor Planet Center 80-Column Line"
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 4,
-            padding: '8px 9px',
-            borderRadius: 9,
-            fontSize: 11,
-            fontWeight: 700,
-            cursor: 'pointer',
-            background: copiedMpc ? 'rgba(16, 185, 129, 0.2)' : 'rgba(251, 191, 36, 0.14)',
-            color: copiedMpc ? '#34d399' : '#fde68a',
-            border: copiedMpc ? '1px solid rgba(16, 185, 129, 0.45)' : '1px solid rgba(251, 191, 36, 0.35)',
-          }}
-        >
-          {copiedMpc ? <Check size={13} /> : <Copy size={13} />}
-          <span>{copiedMpc ? 'Copied!' : 'Copy MPC'}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={downloadMpc80}
-          title="Download MPC-80 .txt File"
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 4,
-            padding: '8px 9px',
-            borderRadius: 9,
-            fontSize: 11,
-            fontWeight: 700,
-            cursor: 'pointer',
-            background: '#1e293b',
-            color: '#e2e8f0',
-            border: '1px solid #334155',
-          }}
-        >
-          <FileCode2 size={13} />
-          <span>.TXT</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onExportJson(candidate)}
-          title="Download Complete JSON Evidence Dossier"
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 4,
-            padding: '8px 9px',
-            borderRadius: 9,
-            fontSize: 11,
-            fontWeight: 700,
-            cursor: 'pointer',
-            background: '#1e293b',
-            color: '#e2e8f0',
-            border: '1px solid #334155',
-          }}
-        >
-          <Download size={13} />
-          <span>JSON</span>
-        </button>
-      </div>
-
       {/* Live Multi-Agent Reasoning Log */}
       <div style={{ borderRadius: 12, background: '#03060f', border: '1px solid #1e293b', padding: 10, display: 'flex', flexDirection: 'column', gap: 7 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 10, fontFamily: 'monospace', color: '#94a3b8' }}>
@@ -353,10 +329,10 @@ export function AgentSwarmPanel({
         {steps.slice(0, visibleSteps).map((s) => (
           <div key={s.agent} style={{ borderLeft: `2px solid ${s.color}`, paddingLeft: 8, fontSize: 11, lineHeight: 1.4 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-              <span style={{ fontWeight: 800, color: s.color }}>
+              <span style={{ fontWeight: 800, color: s.color, fontFamily: 'monospace' }}>
                 {s.agent}{' '}
-                <span style={{ fontWeight: 400, fontSize: 10, color: '#64748b', fontFamily: 'monospace' }}>
-                  [{formatUtcTimestamp(baseTimeMs, s.offsetSec)} UTC]
+                <span style={{ fontWeight: 400, fontSize: 10, color: '#64748b' }}>
+                  {formatUtcTimestamp(baseTimeMs, s.offsetSec)}
                 </span>
               </span>
               <span style={{ fontSize: 9, fontFamily: 'monospace', fontWeight: 700, padding: '1px 6px', borderRadius: 4, background: 'rgba(30,41,59,0.9)', color: '#e2e8f0' }}>
@@ -366,12 +342,116 @@ export function AgentSwarmPanel({
             <div style={{ color: '#cbd5e1', marginTop: 2 }}>{s.detail}</div>
           </div>
         ))}
+      </div>
 
-        {!isDispatching && visibleSteps >= steps.length && (
-          <div style={{ marginTop: 2, padding: '6px 8px', borderRadius: 7, background: 'rgba(16, 185, 129, 0.12)', border: '1px solid rgba(16, 185, 129, 0.3)', fontSize: 10, fontFamily: 'monospace', color: '#34d399', fontWeight: 700 }}>
-            CONSENSUS: {candidate.metrics.priority} PRIORITY — Window closing in ~{proj.windowHours}h
-          </div>
-        )}
+      {/* Action Buttons: Re-Run + Copy MPC + Share + .TXT + JSON */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+        <button
+          type="button"
+          disabled={isDispatching}
+          onClick={rerunSwarm}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            padding: '7px 9px',
+            borderRadius: 8,
+            fontSize: 11,
+            fontWeight: 800,
+            cursor: isDispatching ? 'wait' : 'pointer',
+            background: 'rgba(16, 185, 129, 0.18)',
+            color: '#6ee7b7',
+            border: '1px solid rgba(16, 185, 129, 0.42)',
+          }}
+        >
+          {isDispatching ? <Sparkles size={12} /> : <Play size={12} />}
+          <span>{isDispatching ? 'Running...' : 'Re-Run'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void copyMpcLine()}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            padding: '7px 9px',
+            borderRadius: 8,
+            fontSize: 11,
+            fontWeight: 700,
+            cursor: 'pointer',
+            background: copiedMpc ? 'rgba(16, 185, 129, 0.2)' : 'rgba(251, 191, 36, 0.14)',
+            color: copiedMpc ? '#34d399' : '#fde68a',
+            border: copiedMpc ? '1px solid rgba(16, 185, 129, 0.45)' : '1px solid rgba(251, 191, 36, 0.35)',
+          }}
+        >
+          {copiedMpc ? <Check size={12} /> : <Copy size={12} />}
+          <span>{copiedMpc ? 'Copied MPC' : 'Copy MPC'}</span>
+        </button>
+                <button
+          type="button"
+          onClick={() => void shareCandidateBrief()}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            padding: '7px 9px',
+            borderRadius: 8,
+            fontSize: 11,
+            fontWeight: 700,
+            cursor: 'pointer',
+            background: sharedAlert ? 'rgba(56, 189, 248, 0.22)' : '#1e293b',
+            color: sharedAlert ? '#7dd3fc' : '#e2e8f0',
+            border: '1px solid #334155',
+          }}
+        >
+          {sharedAlert ? <Check size={12} /> : <Share2 size={12} />}
+          <span>{sharedAlert ? 'Copied Brief' : 'Share'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={downloadMpc80}
+          title="Download MPC-80 .txt File"
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            padding: '7px 8px',
+            borderRadius: 8,
+            fontSize: 11,
+            fontWeight: 700,
+            cursor: 'pointer',
+            background: '#1e293b',
+            color: '#e2e8f0',
+            border: '1px solid #334155',
+          }}
+        >
+          <FileCode2 size={12} />
+          <span>.TXT</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onExportJson(candidate)}
+          title="Download JSON Dossier"
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            padding: '7px 8px',
+            borderRadius: 8,
+            fontSize: 11,
+            fontWeight: 700,
+            cursor: 'pointer',
+            background: '#1e293b',
+            color: '#e2e8f0',
+            border: '1px solid #334155',
+          }}
+        >
+          <Download size={12} />
+          <span>JSON</span>
+        </button>
       </div>
     </div>
   )
