@@ -52,12 +52,12 @@ SkySieve AI is engineered around a predictable compute-to-discovery scaling curv
 
 * **Frontend:** React 18, TypeScript, Vite, Lucide Icons, HTML5 Canvas & Web Audio API
 * **Backend:** Vercel Serverless Functions (`/api/scan`) querying live public astronomy APIs
-* **Deployment:** [https://vercel.app](https://skysieve-ai-five.vercel.app/))
+* **Deployment:** https://skysieve-ai-five.vercel.app/
 
 ### Run Locally
 
 ```bash
-git clone https://github.com
+git clone https://github.com/BondJamesOO7/skysieve-ai.git
 cd skysieve-ai
 npm install
 npm run dev
