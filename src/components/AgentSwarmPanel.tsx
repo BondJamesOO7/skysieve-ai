@@ -2,53 +2,38 @@ import { useEffect, useMemo, useState } from 'react'
 import {
   Bot,
   Check,
-  Clock,
+  ChevronDown,
+  ChevronUp,
+  Compass,
   Copy,
   Download,
+  ExternalLink,
   FileCode2,
-  Play,
-  Share2,
+  Loader2,
+  MapPin,
+  Moon,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Sun,
 } from 'lucide-react'
+import type { ExplainResponse, SkyCandidate } from '../../api/_lib/types'
+import {
+  computeVisibilityReport,
+  type ObserverLocation,
+  type VisibilityReport,
+} from '../lib/astronomy'
 
-export interface SwarmCandidate {
-  id: string
-  archive: 'ZTF / ALeRCE' | 'NASA JPL Scout'
-  classification: string
-  anomalyScore: number
-  isUncatalogued: boolean
-  ra: number
-  dec: number
-  magnitude: number
-  detections: number
-  lastSeenUtc: string
-  explorerUrl: string
-  agentSummary: string
-  metrics: {
-    rateOfChange: string
-    catalogMatch: string
-    priority: 'HIGH' | 'MEDIUM' | 'LOW'
-  }
-}
-
-interface AgentStep {
-  agent: string
-  offsetSec: number
-  status: string
-  detail: string
-  color: string
-}
-
-export function formatMpc80Line(c: SwarmCandidate): string {
+export function formatMpc80Line(c: SkyCandidate): string {
   const desig = c.id.replace(/[^A-Za-z0-9]/g, '').slice(0, 7).padEnd(7, ' ')
-  const dt = new Date(c.lastSeenUtc || Date.now())
-  const year = dt.getUTCFullYear()
-  const month = String(dt.getUTCMonth() + 1).padStart(2, '0')
+  const dt = new Date(c.lastSeenUtc.replace(' UTC', 'Z'))
+  const validDt = Number.isNaN(dt.getTime()) ? new Date() : dt
+  const year = validDt.getUTCFullYear()
+  const month = String(validDt.getUTCMonth() + 1).padStart(2, '0')
   const dayFrac = (
-    dt.getUTCDate() +
-    (dt.getUTCHours() + dt.getUTCMinutes() / 60 + dt.getUTCSeconds() / 3600) / 24
+    validDt.getUTCDate() +
+    (validDt.getUTCHours() + validDt.getUTCMinutes() / 60 + validDt.getUTCSeconds() / 3600) / 24
   )
     .toFixed(5)
     .padStart(8, '0')
@@ -68,188 +53,163 @@ export function formatMpc80Line(c: SwarmCandidate): string {
   const decS = ((decMFloat - decM) * 60).toFixed(1).padStart(4, '0')
   const decStr = `${decSign}${String(decD).padStart(2, '0')} ${String(decM).padStart(2, '0')} ${decS}`
 
-  const magStr = c.magnitude.toFixed(1).padStart(5, ' ')
-  const band = c.archive === 'NASA JPL Scout' ? 'V' : 'r'
-  const obsCode = c.archive === 'NASA JPL Scout' ? 'F51' : 'I41'
+  const magVal = c.apparentMagnitude ?? 20.0
+  const magStr = magVal.toFixed(1).padStart(5, ' ')
+  const band = c.apparentMagnitudeBand === 'g' || c.apparentMagnitudeBand === 'r' || c.apparentMagnitudeBand === 'i' ? c.apparentMagnitudeBand : 'V'
+  const obsCode = c.archive === 'NASA JPL Scout' ? '500' : 'I41'
 
   return `     ${desig}  C${year} ${month} ${dayFrac} ${raStr} ${decStr}         ${magStr} ${band}      ${obsCode}`
 }
 
-export function computeOrbitProjection(c: SwarmCandidate) {
-  const seed = c.id.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 11)
-  const isNeo = c.archive === 'NASA JPL Scout'
-  const dRa12h = Number((((isNeo ? 0.85 : 0.12) * ((seed % 7) - 3 || 1.5))).toFixed(3))
-  const dDec12h = Number((((isNeo ? 0.52 : 0.08) * ((seed % 5) - 2 || -1.2))).toFixed(3))
-  const nextRa = Number((((c.ra + dRa12h) % 360 + 360) % 360).toFixed(4))
-  const nextDec = Number(Math.max(-89, Math.min(89, c.dec + dDec12h)).toFixed(4))
-  const windowHours = isNeo
-    ? Math.max(4.5, Number((26 - c.anomalyScore * 0.18).toFixed(1)))
-    : Math.max(12, Number((72 - c.anomalyScore * 0.45).toFixed(1)))
-  const skepticSurvival = Math.min(99, Math.max(61, Math.round(c.anomalyScore * 0.94 + (c.isUncatalogued ? 7 : -6))))
-
-  return { dRa12h, dDec12h, nextRa, nextDec, windowHours, skepticSurvival }
-}
-
-function formatUtcTimestamp(baseMs: number, offsetSec: number): string {
-  const d = new Date(baseMs + offsetSec * 1000)
-  return d.toISOString().slice(11, 19)
-}
+const OBSERVATORY_PRESETS: Array<{ label: string; lat: number; lon: number; elev: number }> = [
+  { label: 'Cerro Paranal (CL)', lat: -24.6275, lon: -70.4044, elev: 2635 },
+  { label: 'São Paulo (BR)', lat: -23.5505, lon: -46.6333, elev: 760 },
+  { label: 'Palomar (US)', lat: 33.3563, lon: -116.865, elev: 1712 },
+  { label: 'Roque de los Muchachos (ES)', lat: 28.7636, lon: -17.8947, elev: 2396 },
+]
 
 export function AgentSwarmPanel({
   candidate,
-  dispatchNonce = 0,
+  observer,
+  onObserverChange,
+  onRequestBrowserLocation,
+  onCandidateUpdated,
+  onUsageLogged,
   onExportJson,
 }: {
-  candidate: SwarmCandidate
-  dispatchNonce?: number
-  onExportJson: (c: SwarmCandidate) => void
+  candidate: SkyCandidate
+  observer: ObserverLocation
+  onObserverChange: (loc: ObserverLocation) => void
+  onRequestBrowserLocation: () => void
+  onCandidateUpdated: (updated: SkyCandidate) => void
+  onUsageLogged: (resp: ExplainResponse) => void
+  onExportJson: (c: SkyCandidate, vis: VisibilityReport, explain: ExplainResponse | null) => void
 }) {
-  const [visibleSteps, setVisibleSteps] = useState<number>(1)
-  const [isDispatching, setIsDispatching] = useState<boolean>(true)
-  const [copiedMpc, setCopiedMpc] = useState<boolean>(false)
-  const [sharedAlert, setSharedAlert] = useState<boolean>(false)
-  const [baseTimeMs, setBaseTimeMs] = useState<number>(() => Date.now())
+  const [showCalcDetails, setShowCalcDetails] = useState(false)
+  const [showManualLoc, setShowManualLoc] = useState(false)
+  const [manualLat, setManualLat] = useState(String(observer.latitude))
+  const [manualLon, setManualLon] = useState(String(observer.longitude))
+  const [manualElev, setManualElev] = useState(String(observer.elevationM))
+  const [runningCrossMatch, setRunningCrossMatch] = useState(false)
+  const [explainLoading, setExplainLoading] = useState(false)
+  const [explainData, setExplainData] = useState<ExplainResponse | null>(null)
+  const [copiedMpc, setCopiedMpc] = useState(false)
 
-  const proj = useMemo(() => computeOrbitProjection(candidate), [candidate])
-
-  const steps: AgentStep[] = useMemo(() => {
-    const isNeo = candidate.archive === 'NASA JPL Scout'
-    return [
-      {
-        agent: '[Scout]',
-        offsetSec: 0,
-        status: 'INGESTED',
-        detail: `Tracklet ${candidate.id} ingested from ${candidate.archive} · ${candidate.detections} obs · V/r=${candidate.magnitude} · ${candidate.metrics.rateOfChange}`,
-        color: '#38bdf8',
-      },
-      {
-        agent: '[Cross-Match]',
-        offsetSec: 2,
-        status: candidate.isUncatalogued ? 'NO MATCH' : 'CATALOGUED',
-        detail: `Gaia DR3 + Pan-STARRS DR2 (3″) → ${candidate.metrics.catalogMatch}. SIMBAD + MPC check clear.`,
-        color: '#34d399',
-      },
-      {
-        agent: '[Orbit Linker]',
-        offsetSec: 5,
-        status: `≈${proj.windowHours}h LEFT`,
-        detail: `+12h motion vector computed (RA ${proj.nextRa}°, Dec ${proj.nextDec}°) · Window remaining ≈ ${proj.windowHours}h`,
-        color: '#fbbf24',
-      },
-      {
-        agent: '[Skeptic]',
-        offsetSec: 8,
-        status: `${proj.skepticSurvival}% SURVIVED`,
-        detail: isNeo
-          ? 'Artifact & LEO/Starlink satellite checks passed · Multi-night arc curvature consistent · Real candidate.'
-          : 'PSF diffraction spike, CCD crosstalk & known AGN templates rejected · Anomaly persists > 4.8σ.',
-        color: '#f472b6',
-      },
-      {
-        agent: '[Reporter]',
-        offsetSec: 11,
-        status: 'MPC-READY',
-        detail: `${candidate.metrics.priority} PRIORITY (${candidate.anomalyScore}/100) · MPC-80 format ready · Follow-up recommended.`,
-        color: '#c084fc',
-      },
-    ]
-  }, [candidate, proj])
   useEffect(() => {
-    setIsDispatching(true)
-    setVisibleSteps(1)
-    setCopiedMpc(false)
-    setSharedAlert(false)
-    setBaseTimeMs(Date.now())
+    setManualLat(String(observer.latitude))
+    setManualLon(String(observer.longitude))
+    setManualElev(String(observer.elevationM))
+  }, [observer])
 
-    let step = 1
-    const timer = window.setInterval(() => {
-      step += 1
-      setVisibleSteps(step)
-      if (step >= 5) {
-        window.clearInterval(timer)
-        setIsDispatching(false)
+  const visibility = useMemo(
+    () => computeVisibilityReport(candidate.ra, candidate.dec, candidate.motion, observer),
+    [candidate.ra, candidate.dec, candidate.motion, observer],
+  )
+
+  const runExplain = async (target: SkyCandidate, vis: VisibilityReport) => {
+    setExplainLoading(true)
+    try {
+      const res = await fetch('/api/explain', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          candidate: target,
+          visibility: {
+            observerLabel: vis.observer.label,
+            latitude: vis.observer.latitude,
+            longitude: vis.observer.longitude,
+            targetAltNowDeg: vis.targetAltNowDeg,
+            sunAltNowDeg: vis.sunAltNowDeg,
+            moonAltNowDeg: vis.moonAltNowDeg,
+            moonIlluminationPct: vis.moonIlluminationPct,
+            moonSeparationDeg: vis.moonSeparationNowDeg,
+            darkObservableHoursNext24h: vis.darkObservableHoursNext24h,
+            projectedPlus12hRa: vis.plus12h.nextRaDeg,
+            projectedPlus12hDec: vis.plus12h.nextDecDeg,
+          },
+        }),
+      })
+      const json = (await res.json()) as ExplainResponse
+      if (json.ok) {
+        setExplainData(json)
+        onUsageLogged(json)
       }
-    }, 320)
+    } catch {
+      setExplainData(null)
+    } finally {
+      setExplainLoading(false)
+    }
+  }
 
-    return () => window.clearInterval(timer)
-  }, [candidate.id, dispatchNonce])
+  useEffect(() => {
+    setExplainData(null)
+    void runExplain(candidate, visibility)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [candidate.id, candidate.crossMatch.simbad.queriedAtUtc, candidate.crossMatch.gaia.queriedAtUtc])
 
-  const rerunSwarm = () => {
-    setIsDispatching(true)
-    setVisibleSteps(1)
-    setBaseTimeMs(Date.now())
-    let step = 1
-    const timer = window.setInterval(() => {
-      step += 1
-      setVisibleSteps(step)
-      if (step >= steps.length) {
-        window.clearInterval(timer)
-        setIsDispatching(false)
+  const handleRunCrossMatchNow = async () => {
+    setRunningCrossMatch(true)
+    try {
+      const res = await fetch('/api/crossmatch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ candidate }),
+      })
+      const json = (await res.json()) as {
+        ok: boolean
+        crossMatch?: SkyCandidate['crossMatch']
+        skeptic?: SkyCandidate['skeptic']
       }
-    }, 320)
+      if (json.ok && json.crossMatch && json.skeptic) {
+        onCandidateUpdated({
+          ...candidate,
+          crossMatch: json.crossMatch,
+          skeptic: json.skeptic,
+        })
+      }
+    } finally {
+      setRunningCrossMatch(false)
+    }
   }
 
   const copyMpcLine = async () => {
     try {
       await navigator.clipboard.writeText(formatMpc80Line(candidate))
       setCopiedMpc(true)
-      window.setTimeout(() => setCopiedMpc(false), 2200)
+      window.setTimeout(() => setCopiedMpc(false), 2000)
     } catch {
-      // Ignore if clipboard blocked
-    }
-  }
-
-  const shareCandidateBrief = async () => {
-    const summary = [
-      `SkySieve AI · ${candidate.id} (Score ${candidate.anomalyScore}/100)`,
-      `Archive: ${candidate.archive} | RA ${candidate.ra}°, Dec ${candidate.dec}° | Mag ${candidate.magnitude}`,
-      `Window remaining: ~${proj.windowHours}h | Red-Team Skeptic: ${proj.skepticSurvival}% survived`,
-      `MPC-80: ${formatMpc80Line(candidate).trim()}`,
-    ].join('\n')
-    try {
-      await navigator.clipboard.writeText(summary)
-      setSharedAlert(true)
-      window.setTimeout(() => setSharedAlert(false), 2400)
-    } catch {
-      // Ignore if clipboard blocked
+      // Ignore
     }
   }
 
   const downloadMpc80 = () => {
     const header = [
-      'COD I41',
-      'CON SkySieve AI Autonomous Triage Observatory [skysieve-ai-five.vercel.app]',
-      'OBS SkySieve 5-Agent Autonomous Pipeline',
-      'MEA SkySieve Astrometric Solver',
-      'TEL 1.2-m ZTF / Pan-STARRS Archival Feed',
-      'NET Gaia DR3',
-      `COM Candidate ${candidate.id} | Score ${candidate.anomalyScore}/100 | Skeptic ${proj.skepticSurvival}%`,
+      'COD 500',
+      'COM DRAFT ASTROMETRY EXPORT ONLY — NOT SUBMITTED TO MPC',
+      `COM Candidate ${candidate.id} (${candidate.archive})`,
       formatMpc80Line(candidate),
       '',
     ].join('\n')
-
     const blob = new Blob([header], { type: 'text/plain;charset=utf-8' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `skysieve-${candidate.id.toLowerCase()}-mpc80.txt`
+    a.download = `skysieve-${candidate.id.toLowerCase()}-mpc80-draft.txt`
     a.click()
     URL.revokeObjectURL(url)
   }
 
-  const isCriticalWindow = proj.windowHours < 12
-  const windowUrgencyPct = Math.max(10, Math.min(100, Math.round((proj.windowHours / 48) * 100)))
-  const swarmProgressPct = Math.round((Math.min(visibleSteps, steps.length) / steps.length) * 100)
+  const { simbad, gaia } = candidate.crossMatch
+  const anyCrossMatchNotRun = simbad.status === 'not_run' || gaia.status === 'not_run'
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-      {/* Live Swarm Banner */}
       <div
         style={{
           borderRadius: 10,
           padding: '8px 10px',
-          background: isDispatching ? 'rgba(56, 189, 248, 0.14)' : 'rgba(16, 185, 129, 0.12)',
-          border: isDispatching ? '1px solid rgba(56, 189, 248, 0.4)' : '1px solid rgba(16, 185, 129, 0.35)',
+          background: anyCrossMatchNotRun ? 'rgba(245, 158, 11, 0.12)' : 'rgba(16, 185, 129, 0.12)',
+          border: anyCrossMatchNotRun ? '1px solid rgba(245, 158, 11, 0.4)' : '1px solid rgba(16, 185, 129, 0.35)',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -258,115 +218,413 @@ export function AgentSwarmPanel({
       >
         <div>
           <div style={{ fontSize: 11, fontWeight: 800, color: '#fff', fontFamily: 'monospace' }}>
-            {isDispatching
-              ? `Swarm Dispatched — ${candidate.id} (Score ${candidate.anomalyScore}/100)`
-              : `Swarm Consensus — ${candidate.id} (${candidate.metrics.priority})`}
+            {candidate.id} · Heuristic {candidate.skeptic.heuristicScore}/100 ({candidate.skeptic.priority})
           </div>
-          <div style={{ fontSize: 10, color: isDispatching ? '#7dd3fc' : '#6ee7b7' }}>
-            {isDispatching ? '5-Agent Autonomous Triage in progress...' : `Window closing in ~${proj.windowHours}h · Ready for follow-up`}
+          <div style={{ fontSize: 10, color: anyCrossMatchNotRun ? '#fcd34d' : '#6ee7b7' }}>
+            {anyCrossMatchNotRun
+              ? 'Pipeline complete with partial Cross-Match (see "not run" steps below)'
+              : 'All 5 deterministic/LLM stages executed with verifiable queries'}
           </div>
         </div>
-        <span style={{ fontSize: 11, fontWeight: 800, fontFamily: 'monospace', color: isDispatching ? '#38bdf8' : '#34d399' }}>
-          {swarmProgressPct}%
+        <span style={{ fontSize: 10, fontWeight: 800, fontFamily: 'monospace', color: '#cbd5e1' }}>
+          {candidate.skeptic.passedCount}P / {candidate.skeptic.flaggedCount}F / {candidate.skeptic.notRunCount}NR
         </span>
       </div>
 
-      {/* Observation Window & Red-Team Survival Strip */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-        <div
-          style={{
-            borderRadius: 10,
-            background: isCriticalWindow ? 'rgba(244, 63, 94, 0.14)' : 'rgba(245, 158, 11, 0.1)',
-            border: isCriticalWindow ? '1px solid rgba(244, 63, 94, 0.45)' : '1px solid rgba(245, 158, 11, 0.3)',
-            padding: '8px 10px',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, fontWeight: 800, color: isCriticalWindow ? '#fda4af' : '#fbbf24' }}>
-            <Clock size={12} /> <span>{isCriticalWindow ? 'URGENT WINDOW' : 'OBSERVATION WINDOW'}</span>
-          </div>
-          <div style={{ marginTop: 3, fontSize: 14, fontWeight: 800, color: isCriticalWindow ? '#fecdd3' : '#fff' }}>
-            ~{proj.windowHours}h remaining
-          </div>
-          <div style={{ marginTop: 5, height: 4, borderRadius: 99, background: 'rgba(30, 41, 59, 0.9)', overflow: 'hidden' }}>
-            <div style={{ width: `${windowUrgencyPct}%`, height: '100%', background: isCriticalWindow ? '#f43f5e' : '#fbbf24' }} />
-          </div>
-          <div style={{ marginTop: 4, fontSize: 10, color: '#cbd5e1' }}>
-            +12h: {proj.nextRa}°, {proj.nextDec}°
+      <div style={{ borderRadius: 10, background: '#040814', border: '1px solid #1e293b', padding: '8px 10px', fontSize: 11 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#7dd3fc', fontWeight: 700 }}>
+            <MapPin size={12} />
+            <span>
+              Observer: {observer.label} ({observer.latitude.toFixed(2)}°, {observer.longitude.toFixed(2)}°)
+            </span>
+          </span>
+          <div style={{ display: 'flex', gap: 5 }}>
+            <button
+              type="button"
+              onClick={onRequestBrowserLocation}
+              style={{
+                padding: '3px 7px',
+                borderRadius: 6,
+                fontSize: 10,
+                fontWeight: 700,
+                background: 'rgba(56, 189, 248, 0.16)',
+                color: '#7dd3fc',
+                border: '1px solid rgba(56, 189, 248, 0.35)',
+              }}
+            >
+              Use Browser GPS
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowManualLoc((v) => !v)}
+              style={{
+                padding: '3px 7px',
+                borderRadius: 6,
+                fontSize: 10,
+                fontWeight: 700,
+                background: '#1e293b',
+                color: '#cbd5e1',
+                border: '1px solid #334155',
+              }}
+            >
+              {showManualLoc ? 'Hide Manual' : 'Edit Lat/Lon'}
+            </button>
           </div>
         </div>
 
-        <div style={{ borderRadius: 10, background: 'rgba(244, 114, 182, 0.1)', border: '1px solid rgba(244, 114, 182, 0.3)', padding: '8px 10px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, fontWeight: 700, color: '#f472b6' }}>
-            {proj.skepticSurvival >= 80 ? <ShieldCheck size={12} /> : <ShieldAlert size={12} />}
-            <span>RED-TEAM SKEPTIC</span>
+        {showManualLoc && (
+          <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid #1e293b', display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+              {OBSERVATORY_PRESETS.map((p) => (
+                <button
+                  key={p.label}
+                  type="button"
+                  onClick={() =>
+                    onObserverChange({
+                      label: p.label,
+                      latitude: p.lat,
+                      longitude: p.lon,
+                      elevationM: p.elev,
+                      source: 'manual',
+                    })
+                  }
+                  style={{
+                    padding: '3px 6px',
+                    borderRadius: 5,
+                    fontSize: 10,
+                    background: '#0f172a',
+                    color: '#94a3b8',
+                    border: '1px solid #334155',
+                  }}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr auto', gap: 5 }}>
+              <input
+                type="number"
+                step="0.01"
+                value={manualLat}
+                onChange={(e) => setManualLat(e.target.value)}
+                placeholder="Lat"
+                style={{ background: '#0f172a', border: '1px solid #334155', borderRadius: 6, color: '#fff', padding: '4px 6px', fontSize: 11, width: '100%' }}
+              />
+              <input
+                type="number"
+                step="0.01"
+                value={manualLon}
+                onChange={(e) => setManualLon(e.target.value)}
+                placeholder="Lon"
+                style={{ background: '#0f172a', border: '1px solid #334155', borderRadius: 6, color: '#fff', padding: '4px 6px', fontSize: 11, width: '100%' }}
+              />
+              <input
+                type="number"
+                step="10"
+                value={manualElev}
+                onChange={(e) => setManualElev(e.target.value)}
+                placeholder="Elev (m)"
+                style={{ background: '#0f172a', border: '1px solid #334155', borderRadius: 6, color: '#fff', padding: '4px 6px', fontSize: 11, width: '100%' }}
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  const lat = Number(manualLat)
+                  const lon = Number(manualLon)
+                  const elev = Number(manualElev) || 0
+                  if (Number.isFinite(lat) && Number.isFinite(lon) && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) {
+                    onObserverChange({
+                      label: 'Manual Coordinates',
+                      latitude: lat,
+                      longitude: lon,
+                      elevationM: elev,
+                      source: 'manual',
+                    })
+                    setShowManualLoc(false)
+                  }
+                }}
+                style={{ padding: '4px 8px', borderRadius: 6, background: '#38bdf8', color: '#020617', fontWeight: 800, fontSize: 10 }}
+              >
+                Apply
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+        <div style={{ borderRadius: 10, background: 'rgba(56, 189, 248, 0.08)', border: '1px solid rgba(56, 189, 248, 0.28)', padding: '8px 10px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, fontWeight: 800, color: '#7dd3fc' }}>
+            <Compass size={12} /> <span>TARGET VISIBILITY (24H)</span>
           </div>
           <div style={{ marginTop: 3, fontSize: 14, fontWeight: 800, color: '#fff' }}>
-            {proj.skepticSurvival}% survived
+            {visibility.darkObservableHoursNext24h}h dark &ge; 20°
           </div>
-          <div style={{ marginTop: 5, height: 4, borderRadius: 99, background: 'rgba(30, 41, 59, 0.9)', overflow: 'hidden' }}>
-            <div style={{ width: `${proj.skepticSurvival}%`, height: '100%', background: '#34d399' }} />
+          <div style={{ marginTop: 3, fontSize: 10, color: '#cbd5e1', lineHeight: 1.4 }}>
+            Now Alt: <strong>{visibility.targetAltNowDeg}°</strong> (Az {visibility.targetAzNowDeg}°) · Peak: <strong>{visibility.maxTargetAltNext24hDeg}°</strong>
+            {visibility.bestTimeUtc ? ` @ ${visibility.bestTimeUtc}` : ''}
           </div>
-          <div style={{ marginTop: 4, fontSize: 10, color: '#cbd5e1' }}>
-            Artifact &amp; satellite checks
+          <div style={{ marginTop: 3, fontSize: 10, color: '#94a3b8' }}>
+            {visibility.plus12h.available && visibility.plus12h.nextRaDeg !== null
+              ? `+12h: RA ${visibility.plus12h.nextRaDeg.toFixed(3)}°, Dec ${visibility.plus12h.nextDecDeg!.toFixed(3)}° (Alt ${visibility.targetAlt12hDeg}°)`
+              : '+12h position: unavailable (no directional rate)'}
+          </div>
+        </div>
+
+        <div style={{ borderRadius: 10, background: 'rgba(192, 132, 252, 0.08)', border: '1px solid rgba(192, 132, 252, 0.28)', padding: '8px 10px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, fontWeight: 800, color: '#d8b4fe' }}>
+            <Sun size={12} /> <Moon size={12} /> <span>SUN &amp; MOON CONDITIONS</span>
+          </div>
+          <div style={{ marginTop: 3, fontSize: 12, fontWeight: 800, color: '#fff' }}>
+            {visibility.twilightState}
+          </div>
+          <div style={{ marginTop: 3, fontSize: 10, color: '#cbd5e1', lineHeight: 1.4 }}>
+            Sun Alt: <strong>{visibility.sunAltNowDeg}°</strong> · Moon Alt: <strong>{visibility.moonAltNowDeg}°</strong>
+          </div>
+          <div style={{ marginTop: 3, fontSize: 10, color: '#94a3b8' }}>
+            Moon Illum: <strong>{visibility.moonIlluminationPct}%</strong> · Sep: <strong>{visibility.moonSeparationNowDeg}°</strong>
           </div>
         </div>
       </div>
 
-      {/* Live Multi-Agent Reasoning Log */}
-      <div style={{ borderRadius: 12, background: '#03060f', border: '1px solid #1e293b', padding: 10, display: 'flex', flexDirection: 'column', gap: 7 }}>
+      <div style={{ borderRadius: 12, background: '#03060f', border: '1px solid #1e293b', padding: 10, display: 'flex', flexDirection: 'column', gap: 9 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 10, fontFamily: 'monospace', color: '#94a3b8' }}>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#7dd3fc', fontWeight: 700 }}>
-            <Bot size={12} /> SWARM TRACE ({Math.min(visibleSteps, steps.length)}/{steps.length})
+            <Bot size={12} /> 5-AGENT EVIDENCE PIPELINE
           </span>
-          <span>~4.2k TOKENS</span>
+          <span>
+            {explainData?.llmStatus === 'completed'
+              ? `${explainData.usage.totalTokens} TOKENS ($${explainData.usage.measuredCostUsd.toFixed(5)})`
+              : '0 LLM TOKENS USED'}
+          </span>
         </div>
 
-        <div style={{ height: 4, borderRadius: 99, background: '#1e293b', overflow: 'hidden' }}>
-          <div style={{ width: `${swarmProgressPct}%`, height: '100%', background: 'linear-gradient(90deg, #38bdf8, #34d399)', transition: 'width 0.25s ease' }} />
-        </div>
-
-        {steps.slice(0, visibleSteps).map((s) => (
-          <div key={s.agent} style={{ borderLeft: `2px solid ${s.color}`, paddingLeft: 8, fontSize: 11, lineHeight: 1.4 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-              <span style={{ fontWeight: 800, color: s.color, fontFamily: 'monospace' }}>
-                {s.agent}{' '}
-                <span style={{ fontWeight: 400, fontSize: 10, color: '#64748b' }}>
-                  {formatUtcTimestamp(baseTimeMs, s.offsetSec)}
-                </span>
-              </span>
-              <span style={{ fontSize: 9, fontFamily: 'monospace', fontWeight: 700, padding: '1px 6px', borderRadius: 4, background: 'rgba(30,41,59,0.9)', color: '#e2e8f0' }}>
-                {s.status}
-              </span>
-            </div>
-            <div style={{ color: '#cbd5e1', marginTop: 2 }}>{s.detail}</div>
+        <div style={{ borderLeft: '2px solid #38bdf8', paddingLeft: 8, fontSize: 11, lineHeight: 1.45 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+            <span style={{ fontWeight: 800, color: '#38bdf8', fontFamily: 'monospace' }}>[1. Scout · Code Only]</span>
+            <span style={{ fontSize: 9, fontFamily: 'monospace', padding: '1px 5px', borderRadius: 4, background: '#0f172a', color: '#7dd3fc' }}>NO LLM</span>
           </div>
-        ))}
+          <div style={{ color: '#cbd5e1', marginTop: 2 }}>
+            {candidate.archive === 'NASA JPL Scout' ? (
+              <>
+                Ingested Scout NEOCP tracklet · <strong>H = {candidate.absoluteMagnitudeH ?? 'n/a'}</strong> (abs) ·{' '}
+                <strong>V = {candidate.apparentMagnitude ?? 'n/a'}</strong> (apparent) · {candidate.detections} obs · arc{' '}
+                {candidate.scoutMetrics?.arcHours ?? 'n/a'}h · unc {candidate.scoutMetrics?.uncArcmin ?? 'n/a'}′
+              </>
+            ) : (
+              <>
+                Ingested ALeRCE alert ·{' '}
+                <strong>
+                  {candidate.apparentMagnitudeBand ?? 'mag'} = {candidate.apparentMagnitude ?? 'n/a'}
+                </strong>{' '}
+                (latest PSF) · {candidate.detections} dets · RF {candidate.ztfMetrics?.rfClass ?? 'n/a'} (
+                {candidate.ztfMetrics?.rfProb !== null && candidate.ztfMetrics?.rfProb !== undefined
+                  ? `${Math.round(candidate.ztfMetrics.rfProb * 100)}%`
+                  : 'n/a'}
+                )
+              </>
+            )}
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 4, fontSize: 10 }}>
+            <a href={candidate.evidence.apiSummaryUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#38bdf8', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+              <span>Verify Summary API</span> <ExternalLink size={10} />
+            </a>
+            {candidate.evidence.apiEphemerisUrl && (
+              <a href={candidate.evidence.apiEphemerisUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#38bdf8', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                <span>Verify Scout Ephemeris API</span> <ExternalLink size={10} />
+              </a>
+            )}
+            {candidate.evidence.detectionsApiUrl && (
+              <a href={candidate.evidence.detectionsApiUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#38bdf8', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                <span>Verify ALeRCE Detections</span> <ExternalLink size={10} />
+              </a>
+            )}
+            {candidate.evidence.probabilitiesApiUrl && (
+              <a href={candidate.evidence.probabilitiesApiUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#38bdf8', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                <span>Verify Probabilities</span> <ExternalLink size={10} />
+              </a>
+            )}
+          </div>
+        </div>
+
+        <div style={{ borderLeft: '2px solid #34d399', paddingLeft: 8, fontSize: 11, lineHeight: 1.45 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+            <span style={{ fontWeight: 800, color: '#34d399', fontFamily: 'monospace' }}>[2. Cross-Match · TAP 3″]</span>
+            {anyCrossMatchNotRun ? (
+              <button
+                type="button"
+                disabled={runningCrossMatch}
+                onClick={() => void handleRunCrossMatchNow()}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '2px 7px',
+                  borderRadius: 5,
+                  fontSize: 9,
+                  fontWeight: 800,
+                  background: 'rgba(52, 211, 153, 0.2)',
+                  color: '#6ee7b7',
+                  border: '1px solid rgba(52, 211, 153, 0.45)',
+                }}
+              >
+                {runningCrossMatch ? <Loader2 size={10} /> : <RefreshCw size={10} />}
+                <span>{runningCrossMatch ? 'Querying...' : 'Run Now'}</span>
+              </button>
+            ) : (
+              <span style={{ fontSize: 9, fontFamily: 'monospace', padding: '1px 5px', borderRadius: 4, background: '#0f172a', color: '#6ee7b7' }}>NO LLM</span>
+            )}
+          </div>
+          <div style={{ color: '#cbd5e1', marginTop: 3 }}>
+            <div>
+              <strong>SIMBAD:</strong>{' '}
+              <span style={{ color: simbad.status === 'not_run' ? '#fbbf24' : simbad.status === 'match' ? '#fda4af' : '#6ee7b7', fontFamily: 'monospace' }}>
+                {simbad.status === 'not_run' ? 'NOT RUN' : simbad.status === 'match' ? `MATCH (${simbad.matchCount})` : 'NO MATCH (0)'}
+              </span>{' '}
+              — {simbad.rawSummary}
+            </div>
+            <div>
+              <strong>Gaia DR3:</strong>{' '}
+              <span style={{ color: gaia.status === 'not_run' ? '#fbbf24' : gaia.status === 'match' ? '#fda4af' : '#6ee7b7', fontFamily: 'monospace' }}>
+                {gaia.status === 'not_run' ? 'NOT RUN' : gaia.status === 'match' ? `MATCH (${gaia.matchCount})` : 'NO MATCH (0)'}
+              </span>{' '}
+              — {gaia.rawSummary}
+            </div>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginTop: 4, fontSize: 10 }}>
+            <a href={simbad.browserUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#34d399', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+              <span>Open SIMBAD Cone Search</span> <ExternalLink size={10} />
+            </a>
+            <a href={simbad.queryUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#34d399', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+              <span>SIMBAD TAP JSON</span> <ExternalLink size={10} />
+            </a>
+            <a href={gaia.queryUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#34d399', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+              <span>Open Gaia DR3 TAP Query</span> <ExternalLink size={10} />
+            </a>
+          </div>
+        </div>
+
+        <div style={{ borderLeft: '2px solid #fbbf24', paddingLeft: 8, fontSize: 11, lineHeight: 1.45 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+            <span style={{ fontWeight: 800, color: '#fbbf24', fontFamily: 'monospace' }}>[3. Orbit Linker · astronomy-engine]</span>
+            <span style={{ fontSize: 9, fontFamily: 'monospace', padding: '1px 5px', borderRadius: 4, background: '#0f172a', color: '#fde68a' }}>NO LLM</span>
+          </div>
+          <div style={{ color: '#cbd5e1', marginTop: 2 }}>
+            {visibility.plus12h.formulaExplanation}
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowCalcDetails((v) => !v)}
+            style={{
+              marginTop: 4,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              background: 'transparent',
+              color: '#fbbf24',
+              fontSize: 10,
+              padding: 0,
+              fontWeight: 700,
+            }}
+          >
+            {showCalcDetails ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+            <span>{showCalcDetails ? 'Hide calculation steps' : 'Show how each number was computed'}</span>
+          </button>
+          {showCalcDetails && (
+            <ul style={{ margin: '5px 0 0', paddingLeft: 16, fontSize: 10, color: '#94a3b8', display: 'flex', flexDirection: 'column', gap: 3 }}>
+              {visibility.calculationNotes.map((note, idx) => (
+                <li key={idx}>{note}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div style={{ borderLeft: '2px solid #f472b6', paddingLeft: 8, fontSize: 11, lineHeight: 1.45 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+            <span style={{ fontWeight: 800, color: '#f472b6', fontFamily: 'monospace' }}>[4. Skeptic · Deterministic Rules + LLM Explainer]</span>
+            <span style={{ fontSize: 9, fontFamily: 'monospace', padding: '1px 5px', borderRadius: 4, background: '#0f172a', color: '#f9a8d4' }}>
+              {explainData?.llmStatus === 'completed' ? 'LLM EXPLAINER' : 'RULES ONLY'}
+            </span>
+          </div>
+
+          <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', gap: 4 }}>
+            {candidate.skeptic.rules.map((r) => {
+              const badgeColor =
+                r.status === 'PASS' ? '#34d399' : r.status === 'FLAG' ? '#f43f5e' : r.status === 'NOT_RUN' ? '#fbbf24' : '#94a3b8'
+              return (
+                <div key={r.id} style={{ background: 'rgba(15, 23, 42, 0.75)', borderRadius: 6, padding: '4px 7px', fontSize: 10 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                    <span style={{ fontWeight: 700, color: '#e2e8f0', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      {r.status === 'PASS' ? <ShieldCheck size={11} color="#34d399" /> : <ShieldAlert size={11} color={badgeColor} />}
+                      {r.label}
+                    </span>
+                    <span style={{ fontFamily: 'monospace', fontWeight: 800, color: badgeColor }}>{r.status}</span>
+                  </div>
+                  <div style={{ color: '#94a3b8', marginTop: 1 }}>
+                    Observed: <strong style={{ color: '#e2e8f0' }}>{r.value}</strong> (rule: {r.threshold}) ·{' '}
+                    <a href={r.evidenceUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#f472b6' }}>
+                      verify
+                    </a>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+
+          <div style={{ marginTop: 5, fontSize: 10, color: '#94a3b8', fontFamily: 'monospace' }}>
+            Heuristic Priority Formula: {candidate.skeptic.heuristicFormula}
+          </div>
+
+          <div style={{ marginTop: 5, color: '#e2e8f0', background: 'rgba(244, 114, 182, 0.08)', borderRadius: 6, padding: '6px 8px', fontSize: 11 }}>
+            {explainLoading ? (
+              <span style={{ color: '#f9a8d4', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <Loader2 size={11} /> Generating Skeptic explanation from collected evidence...
+              </span>
+            ) : (
+              explainData?.skepticExplanation
+            )}
+          </div>
+        </div>
+
+        <div style={{ borderLeft: '2px solid #c084fc', paddingLeft: 8, fontSize: 11, lineHeight: 1.45 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+            <span style={{ fontWeight: 800, color: '#c084fc', fontFamily: 'monospace' }}>[5. Reporter · Dossier]</span>
+            <button
+              type="button"
+              disabled={explainLoading}
+              onClick={() => void runExplain(candidate, visibility)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '2px 7px',
+                borderRadius: 5,
+                fontSize: 9,
+                fontWeight: 800,
+                background: 'rgba(192, 132, 252, 0.16)',
+                color: '#e9d5ff',
+                border: '1px solid rgba(192, 132, 252, 0.35)',
+              }}
+            >
+              <Sparkles size={10} />
+              <span>{explainLoading ? 'Writing...' : 'Regenerate'}</span>
+            </button>
+          </div>
+          <div style={{ marginTop: 4, color: '#e2e8f0', background: 'rgba(192, 132, 252, 0.08)', borderRadius: 6, padding: '6px 8px' }}>
+            {explainLoading ? 'Drafting evidence-only dossier...' : explainData?.reporterDossier}
+          </div>
+          {explainData && (
+            <div style={{ marginTop: 4, fontSize: 10, fontFamily: 'monospace', color: '#94a3b8' }}>
+              {explainData.llmStatus === 'completed'
+                ? `LLM: ${explainData.provider} (${explainData.model}) · ${explainData.usage.promptTokens} in + ${explainData.usage.completionTokens} out = ${explainData.usage.totalTokens} tokens · $${explainData.usage.measuredCostUsd.toFixed(6)} (${explainData.usage.pricingBasis})`
+                : `Status: ${explainData.llmStatus} — ${explainData.usage.pricingBasis}`}
+            </div>
+          )}
+        </div>
       </div>
 
-      {/* Action Buttons: Re-Run + Copy MPC + Share + .TXT + JSON */}
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
-        <button
-          type="button"
-          disabled={isDispatching}
-          onClick={rerunSwarm}
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 4,
-            padding: '7px 9px',
-            borderRadius: 8,
-            fontSize: 11,
-            fontWeight: 800,
-            cursor: isDispatching ? 'wait' : 'pointer',
-            background: 'rgba(16, 185, 129, 0.18)',
-            color: '#6ee7b7',
-            border: '1px solid rgba(16, 185, 129, 0.42)',
-          }}
-        >
-          {isDispatching ? <Sparkles size={12} /> : <Play size={12} />}
-          <span>{isDispatching ? 'Running...' : 'Re-Run'}</span>
-        </button>
-
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
         <button
           type="button"
           onClick={() => void copyMpcLine()}
@@ -374,82 +632,57 @@ export function AgentSwarmPanel({
             display: 'inline-flex',
             alignItems: 'center',
             gap: 4,
-            padding: '7px 9px',
+            padding: '7px 10px',
             borderRadius: 8,
             fontSize: 11,
             fontWeight: 700,
-            cursor: 'pointer',
             background: copiedMpc ? 'rgba(16, 185, 129, 0.2)' : 'rgba(251, 191, 36, 0.14)',
             color: copiedMpc ? '#34d399' : '#fde68a',
             border: copiedMpc ? '1px solid rgba(16, 185, 129, 0.45)' : '1px solid rgba(251, 191, 36, 0.35)',
           }}
         >
           {copiedMpc ? <Check size={12} /> : <Copy size={12} />}
-          <span>{copiedMpc ? 'Copied MPC' : 'Copy MPC'}</span>
-        </button>
-                <button
-          type="button"
-          onClick={() => void shareCandidateBrief()}
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 4,
-            padding: '7px 9px',
-            borderRadius: 8,
-            fontSize: 11,
-            fontWeight: 700,
-            cursor: 'pointer',
-            background: sharedAlert ? 'rgba(56, 189, 248, 0.22)' : '#1e293b',
-            color: sharedAlert ? '#7dd3fc' : '#e2e8f0',
-            border: '1px solid #334155',
-          }}
-        >
-          {sharedAlert ? <Check size={12} /> : <Share2 size={12} />}
-          <span>{sharedAlert ? 'Copied Brief' : 'Share'}</span>
+          <span>{copiedMpc ? 'Copied Draft MPC-80' : 'Copy Draft MPC-80'}</span>
         </button>
 
         <button
           type="button"
           onClick={downloadMpc80}
-          title="Download MPC-80 .txt File"
           style={{
             display: 'inline-flex',
             alignItems: 'center',
             gap: 4,
-            padding: '7px 8px',
+            padding: '7px 10px',
             borderRadius: 8,
             fontSize: 11,
             fontWeight: 700,
-            cursor: 'pointer',
             background: '#1e293b',
             color: '#e2e8f0',
             border: '1px solid #334155',
           }}
         >
           <FileCode2 size={12} />
-          <span>.TXT</span>
+          <span>Draft .TXT</span>
         </button>
 
         <button
           type="button"
-          onClick={() => onExportJson(candidate)}
-          title="Download JSON Dossier"
+          onClick={() => onExportJson(candidate, visibility, explainData)}
           style={{
             display: 'inline-flex',
             alignItems: 'center',
             gap: 4,
-            padding: '7px 8px',
+            padding: '7px 10px',
             borderRadius: 8,
             fontSize: 11,
             fontWeight: 700,
-            cursor: 'pointer',
             background: '#1e293b',
             color: '#e2e8f0',
             border: '1px solid #334155',
           }}
         >
           <Download size={12} />
-          <span>JSON</span>
+          <span>Evidence JSON</span>
         </button>
       </div>
     </div>
