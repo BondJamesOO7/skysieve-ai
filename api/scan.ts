@@ -108,7 +108,7 @@ async function fetchScoutEphemeris(tdes: string): Promise<ScoutEphFetchResult> {
 
   const url = `https://ssd-api.jpl.nasa.gov/scout.api?tdes=${encodeURIComponent(tdes)}&eph-start=now&n-orbits=200`
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 5500)
+  const timer = setTimeout(() => controller.abort(), 6500)
   try {
     const res = await fetch(url, {
       signal: controller.signal,
@@ -157,7 +157,7 @@ async function fetchScoutEphemeris(tdes: string): Promise<ScoutEphFetchResult> {
     return result
   } catch (err) {
     const isAbort = err instanceof Error && err.name === 'AbortError'
-    return { median: null, statusNote: isAbort ? 'Mode E request timed out (>5.5s)' : 'Mode E network error' }
+    return { median: null, statusNote: isAbort ? 'Mode E request timed out (>6.5s)' : 'Mode E network error' }
   } finally {
     clearTimeout(timer)
   }
@@ -200,13 +200,13 @@ function computeScatterArcsec(rows: ALeRCEDetectionRow[]): number | null {
   return Number(rms.toFixed(3))
 }
 
-async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T, idx: number) => Promise<R>): Promise<R[]> {
   const out: R[] = new Array(items.length)
   let cursor = 0
   async function worker() {
     while (cursor < items.length) {
       const idx = cursor++
-      out[idx] = await fn(items[idx])
+      out[idx] = await fn(items[idx], idx)
     }
   }
   await Promise.all(Array.from({ length: Math.min(limit, Math.max(1, items.length)) }, () => worker()))
@@ -238,9 +238,11 @@ async function fetchNasaNeoScout(limit = 5): Promise<Omit<SkyCandidate, 'crossMa
   const rows = Array.isArray(json?.data) ? json.data.slice(0, limit) : []
   if (rows.length === 0) return []
 
-  return mapWithConcurrency(rows, 2, async (row) => {
+  return mapWithConcurrency(rows, 3, async (row, idx) => {
     const name = String(row.objectName || 'NEOCP-UNKNOWN')
-    const ephRes = await fetchScoutEphemeris(name)
+    const ephRes = idx < 3
+      ? await fetchScoutEphemeris(name)
+      : { median: null, statusNote: 'Mode E skipped in batch (top 3 prioritized)' }
     const eph = ephRes.median
 
     const ra = eph ? eph.ra : parseRaDegrees(row.ra)
@@ -444,7 +446,7 @@ export default async function handler(req: any, res: any) {
 
     const crossMatchMap = await runBatchCrossMatch(
       rawCombined.map((c) => ({ id: c.id, ra: c.ra, dec: c.dec })),
-      { maxBudgetMs: 6500, concurrency: 2, spacingMs: 120 },
+      { maxBudgetMs: 6500, concurrency: 3, spacingMs: 60 },
     )
 
     const candidates: SkyCandidate[] = rawCombined
@@ -480,8 +482,8 @@ export default async function handler(req: any, res: any) {
       archivesQueried: [
         'NASA JPL CNEOS Scout API (Mode S + Mode E)',
         'ZTF / ALeRCE v1 API (/objects + /detections)',
-        'SIMBAD TAP (Harvard/IDIA/CDS mirrors, 3.0" cone)',
-        'Gaia DR3 TAP (ARI/ESA mirrors, 3.0" cone)',
+        'SIMBAD TAP / Harvard CfA (3.0" cone)',
+        'Gaia DR3 TAP (ESA/ARI mirrors, 3.0" cone)',
       ],
       batchStats: {
         objectsScanned: candidates.length,
