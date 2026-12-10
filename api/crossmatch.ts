@@ -3,8 +3,8 @@ import type { CatalogQueryResult, CrossMatchBundle, GaiaMatch, SimbadMatch } fro
 const RADIUS_ARCSEC = 3
 const RADIUS_DEG = RADIUS_ARCSEC / 3600
 const CACHE_TTL_MS = 30 * 60 * 1000
-const BATCH_TIMEOUT_MS = 5000
-const SINGLE_TIMEOUT_MS = 12000
+const BATCH_TIMEOUT_MS = 4000
+const SINGLE_TIMEOUT_MS = 11000
 
 interface CacheEntry {
   expiresAt: number
@@ -13,27 +13,9 @@ interface CacheEntry {
 
 const crossMatchCache = new Map<string, CacheEntry>()
 
-const SIMBAD_MIRRORS = [
-  {
-    name: 'Harvard CfA',
-    tap: 'https://simbad.cfa.harvard.edu/simbad/sim-tap/sync',
-    web: 'https://simbad.cfa.harvard.edu/simbad/sim-coo',
-  },
-  {
-    name: 'IDIA South Africa',
-    tap: 'https://simbad.idia.ac.za/simbad/sim-tap/sync',
-    web: 'https://simbad.idia.ac.za/simbad/sim-coo',
-  },
-  {
-    name: 'CDS Strasbourg',
-    tap: 'https://simbad.cds.unistra.fr/simbad/sim-tap/sync',
-    web: 'https://simbad.cds.unistra.fr/simbad/sim-coo',
-  },
-] as const
-
 const GAIA_MIRRORS = [
-  'https://gaia.ari.uni-heidelberg.de/tap/sync',
   'https://gea.esac.esa.int/tap-server/tap/sync',
+  'https://gaia.ari.uni-heidelberg.de/tap/sync',
 ] as const
 
 function haversineArcsec(ra1Deg: number, dec1Deg: number, ra2Deg: number, dec2Deg: number): number {
@@ -51,16 +33,16 @@ function haversineArcsec(ra1Deg: number, dec1Deg: number, ra2Deg: number, dec2De
   return Number(((c * 180) / Math.PI * 3600).toFixed(3))
 }
 
-export function buildSimbadUrls(ra: number, dec: number, mirrorIdx = 0) {
-  const m = SIMBAD_MIRRORS[mirrorIdx] ?? SIMBAD_MIRRORS[0]
+export function buildSimbadUrls(ra: number, dec: number) {
   const raStr = ra.toFixed(6)
   const decStr = dec.toFixed(6)
   const radStr = RADIUS_DEG.toFixed(9)
   const adql = `SELECT TOP 5 main_id, ra, dec, otype FROM basic WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', ${raStr}, ${decStr}, ${radStr})) = 1`
-  const queryUrl = `${m.tap}?request=doQuery&lang=adql&format=json&query=${encodeURIComponent(adql)}`
+  const idiaTapUrl = `https://simbad.idia.ac.za/simbad/sim-tap/sync?request=doQuery&lang=adql&format=json&query=${encodeURIComponent(adql)}`
   const coordSign = dec >= 0 ? '%2B' : ''
-  const browserUrl = `${m.web}?Coord=${raStr}+${coordSign}${decStr}&Radius=${RADIUS_ARCSEC}&Radius.unit=arcsec`
-  return { adql, tapUrl: m.tap, mirrorName: m.name, queryUrl, browserUrl }
+  const harvardWebUrl = `https://simbad.cfa.harvard.edu/simbad/sim-coo?Coord=${raStr}+${coordSign}${decStr}&Radius=${RADIUS_ARCSEC}&Radius.unit=arcsec`
+  const harvardAsciiUrl = `${harvardWebUrl}&output.format=ASCII`
+  return { idiaTapUrl, harvardWebUrl, harvardAsciiUrl }
 }
 
 export function buildGaiaUrls(ra: number, dec: number, mirrorIdx = 0) {
@@ -105,55 +87,63 @@ async function fetchTapGet(url: string, timeoutMs: number): Promise<Response> {
   }
 }
 
-async function fetchTapPost(tapUrl: string, adql: string, timeoutMs: number): Promise<Response> {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    const body = new URLSearchParams({
-      request: 'doQuery',
-      lang: 'adql',
-      format: 'json',
-      query: adql,
-    }).toString()
-    return await fetch(tapUrl, {
-      method: 'POST',
-      signal: controller.signal,
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'User-Agent': 'SkySieve-AI/0.2',
-      },
-      body,
-    })
-  } finally {
-    clearTimeout(timer)
+function parseHarvardSimbadAscii(text: string, ra: number, dec: number): { ok: boolean; matches: SimbadMatch[] } {
+  const trimmed = text.trim()
+  if (!trimmed) return { ok: false, matches: [] }
+  if (trimmed.includes('No astronomical object found')) {
+    return { ok: true, matches: [] }
   }
+
+  const matches: SimbadMatch[] = []
+  // Single-object format: "Object <id>  ---  <otype>  ---  Coordinates..."
+  const singleMatch = trimmed.match(/^Object\s+(.+?)\s+---\s+(.+?)\s+---/m)
+  if (singleMatch) {
+    matches.push({
+      mainId: singleMatch[1].trim(),
+      otype: singleMatch[2].trim(),
+      ra,
+      dec,
+      sepArcsec: 0,
+    })
+    return { ok: true, matches }
+  }
+
+  // Multi-object pipe-separated ASCII table
+  const lines = trimmed.split('\n').map((l) => l.trim())
+  for (const line of lines) {
+    if (!line || line.startsWith('#') || line.startsWith('---') || line.startsWith('Number of') || line.startsWith('C.D.S.') || line.startsWith('!')) continue
+    if (line.includes('|')) {
+      const cols = line.split('|').map((c) => c.trim())
+      // Typical columns: # | dist(asec) | identifier | typ | ...
+      if (cols.length >= 4 && /^\d+$/.test(cols[0])) {
+        const sep = Number(cols[1])
+        matches.push({
+          mainId: cols[2] || 'Unknown',
+          otype: cols[3] || 'Unknown',
+          ra,
+          dec,
+          sepArcsec: Number.isFinite(sep) ? Number(sep.toFixed(3)) : 0,
+        })
+      }
+    }
+  }
+
+  if (matches.length > 0 || trimmed.includes('Number of objects : 0')) {
+    return { ok: true, matches }
+  }
+  return { ok: false, matches: [] }
 }
 
 async function querySimbad(ra: number, dec: number, timeoutMs: number): Promise<CatalogQueryResult<SimbadMatch>> {
   const nowUtc = new Date().toISOString()
+  const { idiaTapUrl, harvardWebUrl, harvardAsciiUrl } = buildSimbadUrls(ra, dec)
   let lastReason = 'network_error'
-  let lastSummary = 'All SIMBAD mirrors failed'
-  const firstUrls = buildSimbadUrls(ra, dec, 0)
-  let lastUrls = { queryUrl: firstUrls.queryUrl, browserUrl: firstUrls.browserUrl }
+  let lastSummary = 'SIMBAD mirrors failed'
 
-  for (let i = 0; i < SIMBAD_MIRRORS.length; i++) {
-    const info = buildSimbadUrls(ra, dec, i)
-    lastUrls = { queryUrl: info.queryUrl, browserUrl: info.browserUrl }
-    try {
-      let res = await fetchTapPost(info.tapUrl, info.adql, timeoutMs)
-      if (res.status === 404 || res.status === 405) {
-        res = await fetchTapGet(info.queryUrl, timeoutMs)
-      }
-      if (res.status === 429 || res.status === 503) {
-        lastReason = `rate_limited_http_${res.status}`
-        lastSummary = `HTTP ${res.status} (${info.mirrorName})`
-        continue
-      }
-      if (!res.ok) {
-        lastReason = `http_${res.status}`
-        lastSummary = `HTTP ${res.status} (${info.mirrorName})`
-        continue
-      }
+  // 1. Try IDIA South Africa official SIMBAD TAP (ADQL JSON via GET)
+  try {
+    const res = await fetchTapGet(idiaTapUrl, timeoutMs)
+    if (res.ok) {
       const json = (await res.json()) as TapJsonPayload
       const parsed = parseTapRows(json)
       const matches: SimbadMatch[] = parsed
@@ -174,21 +164,54 @@ async function querySimbad(ra: number, dec: number, timeoutMs: number): Promise<
         catalog: 'SIMBAD',
         status: matches.length > 0 ? 'match' : 'no_match',
         radiusArcsec: RADIUS_ARCSEC,
-        queryUrl: info.queryUrl,
-        browserUrl: info.browserUrl,
+        queryUrl: idiaTapUrl,
+        browserUrl: harvardWebUrl,
         queriedAtUtc: nowUtc,
         matchCount: matches.length,
         matches,
         rawSummary:
           matches.length > 0
             ? matches.map((m) => `${m.mainId} [${m.otype}] (${m.sepArcsec}")`).join('; ')
-            : `0 rows within 3.0" (${info.mirrorName})`,
+            : '0 rows within 3.0" (IDIA TAP)',
       }
-    } catch (err) {
-      const isAbort = err instanceof Error && err.name === 'AbortError'
-      lastReason = isAbort ? 'timeout' : 'network_error'
-      lastSummary = isAbort ? `Timed out (${info.mirrorName})` : `Network error (${info.mirrorName})`
     }
+    lastReason = res.status === 429 || res.status === 503 ? `rate_limited_http_${res.status}` : `http_${res.status}`
+    lastSummary = `HTTP ${res.status} (IDIA TAP)`
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError'
+    lastReason = isAbort ? 'timeout' : 'network_error'
+    lastSummary = isAbort ? 'IDIA TAP timed out' : 'IDIA TAP network error'
+  }
+
+  // 2. Fallback to Harvard CfA SIMBAD cone search (fast US mirror)
+  try {
+    const res = await fetchTapGet(harvardAsciiUrl, timeoutMs)
+    if (res.ok) {
+      const text = await res.text()
+      const parsed = parseHarvardSimbadAscii(text, ra, dec)
+      if (parsed.ok) {
+        return {
+          catalog: 'SIMBAD',
+          status: parsed.matches.length > 0 ? 'match' : 'no_match',
+          radiusArcsec: RADIUS_ARCSEC,
+          queryUrl: harvardAsciiUrl,
+          browserUrl: harvardWebUrl,
+          queriedAtUtc: nowUtc,
+          matchCount: parsed.matches.length,
+          matches: parsed.matches,
+          rawSummary:
+            parsed.matches.length > 0
+              ? parsed.matches.map((m) => `${m.mainId} [${m.otype}] (${m.sepArcsec}")`).join('; ')
+              : '0 objects within 3.0" (Harvard CfA)',
+        }
+      }
+    }
+    lastReason = `http_${res.status}`
+    lastSummary = `HTTP ${res.status} (Harvard CfA)`
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError'
+    lastReason = isAbort ? 'timeout' : 'network_error'
+    lastSummary = isAbort ? 'Harvard CfA timed out' : 'Harvard CfA network error'
   }
 
   return {
@@ -196,8 +219,8 @@ async function querySimbad(ra: number, dec: number, timeoutMs: number): Promise<
     status: 'not_run',
     reason: lastReason,
     radiusArcsec: RADIUS_ARCSEC,
-    queryUrl: lastUrls.queryUrl,
-    browserUrl: lastUrls.browserUrl,
+    queryUrl: idiaTapUrl,
+    browserUrl: harvardWebUrl,
     queriedAtUtc: nowUtc,
     matchCount: 0,
     matches: [],
@@ -287,7 +310,7 @@ async function queryGaia(ra: number, dec: number, timeoutMs: number): Promise<Ca
 }
 
 export function makeSkippedCrossMatch(ra: number, dec: number, reason: string): CrossMatchBundle {
-  const simbadUrls = buildSimbadUrls(ra, dec, 0)
+  const simbadUrls = buildSimbadUrls(ra, dec)
   const gaiaUrls = buildGaiaUrls(ra, dec, 0)
   return {
     simbad: {
@@ -295,8 +318,8 @@ export function makeSkippedCrossMatch(ra: number, dec: number, reason: string): 
       status: 'not_run',
       reason,
       radiusArcsec: RADIUS_ARCSEC,
-      queryUrl: simbadUrls.queryUrl,
-      browserUrl: simbadUrls.browserUrl,
+      queryUrl: simbadUrls.idiaTapUrl,
+      browserUrl: simbadUrls.harvardWebUrl,
       queriedAtUtc: null,
       matchCount: 0,
       matches: [],
@@ -344,9 +367,9 @@ export async function runBatchCrossMatch(
   coords: Array<{ id: string; ra: number; dec: number }>,
   options: { maxBudgetMs?: number; concurrency?: number; spacingMs?: number } = {},
 ): Promise<Map<string, CrossMatchBundle>> {
-  const maxBudgetMs = options.maxBudgetMs ?? 6000
-  const concurrency = options.concurrency ?? 2
-  const spacingMs = options.spacingMs ?? 120
+  const maxBudgetMs = options.maxBudgetMs ?? 6500
+  const concurrency = options.concurrency ?? 3
+  const spacingMs = options.spacingMs ?? 60
   const startTime = Date.now()
   const results = new Map<string, CrossMatchBundle>()
   let simbadRateLimited = false
@@ -370,7 +393,7 @@ export async function runBatchCrossMatch(
         continue
       }
 
-      const simbadUrls = buildSimbadUrls(item.ra, item.dec, 0)
+      const simbadUrls = buildSimbadUrls(item.ra, item.dec)
       const gaiaUrls = buildGaiaUrls(item.ra, item.dec, 0)
 
       const [simbad, gaia] = await Promise.all([
@@ -380,8 +403,8 @@ export async function runBatchCrossMatch(
               status: 'not_run',
               reason: 'skipped_after_rate_limit',
               radiusArcsec: RADIUS_ARCSEC,
-              queryUrl: simbadUrls.queryUrl,
-              browserUrl: simbadUrls.browserUrl,
+              queryUrl: simbadUrls.idiaTapUrl,
+              browserUrl: simbadUrls.harvardWebUrl,
               queriedAtUtc: null,
               matchCount: 0,
               matches: [],
