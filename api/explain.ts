@@ -89,46 +89,59 @@ RULES:
 5. Respond ONLY with valid JSON: {"skepticExplanation": string, "reporterDossier": string}, max 90 words each.`
 
 async function callGemini(apiKey: string, payloadJson: string) {
-  const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash'
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
-      contents: [{ role: 'user', parts: [{ text: payloadJson }] }],
-      generationConfig: {
-        temperature: 0.1,
-        maxOutputTokens: 1024,
-        responseMimeType: 'application/json',
-      },
-    }),
-  })
-  if (!res.ok) {
-    const errBody = await res.text()
-    throw new Error(`Gemini HTTP ${res.status}: ${errBody.slice(0, 160)}`)
+  const candidates = process.env.GEMINI_MODEL
+    ? [process.env.GEMINI_MODEL]
+    : ['gemini-flash-latest', 'gemini-3.6-flash', 'gemini-3-flash-preview', 'gemini-3.5-flash', 'gemini-2.5-flash']
+
+  let lastError = 'No Gemini model succeeded'
+
+  for (const model of candidates) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        contents: [{ role: 'user', parts: [{ text: payloadJson }] }],
+        generationConfig: {
+          temperature: 0.1,
+          maxOutputTokens: 1024,
+          responseMimeType: 'application/json',
+        },
+      }),
+    })
+
+    if (!res.ok) {
+      const errBody = await res.text()
+      lastError = `Gemini (${model}) HTTP ${res.status}: ${errBody.slice(0, 140)}`
+      if (res.status === 404 || res.status === 400) continue
+      throw new Error(lastError)
+    }
+
+    const data = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+      usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number }
+    }
+    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}'
+    const jsonSlice = rawText.slice(rawText.indexOf('{'), rawText.lastIndexOf('}') + 1) || '{}'
+    const parsed = JSON.parse(jsonSlice) as { skepticExplanation?: string; reporterDossier?: string }
+    const promptTokens = data.usageMetadata?.promptTokenCount ?? 0
+    const completionTokens = data.usageMetadata?.candidatesTokenCount ?? 0
+    const totalTokens = data.usageMetadata?.totalTokenCount ?? promptTokens + completionTokens
+    const measuredCostUsd = (promptTokens * 0.30 + completionTokens * 2.50) / 1_000_000
+    return {
+      provider: 'Google Gemini',
+      model,
+      parsed,
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      measuredCostUsd,
+      pricingBasis: 'est. $0.30/1M in + $2.50/1M out (Flash tier)',
+    }
   }
-  const data = (await res.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
-    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number }
-  }
-  const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}'
-  const jsonSlice = rawText.slice(rawText.indexOf('{'), rawText.lastIndexOf('}') + 1) || '{}'
-  const parsed = JSON.parse(jsonSlice) as { skepticExplanation?: string; reporterDossier?: string }
-  const promptTokens = data.usageMetadata?.promptTokenCount ?? 0
-  const completionTokens = data.usageMetadata?.candidatesTokenCount ?? 0
-  const totalTokens = data.usageMetadata?.totalTokenCount ?? promptTokens + completionTokens
-  const measuredCostUsd = (promptTokens * 0.30 + completionTokens * 2.50) / 1_000_000
-  return {
-    provider: 'Google Gemini',
-    model,
-    parsed,
-    promptTokens,
-    completionTokens,
-    totalTokens,
-    measuredCostUsd,
-    pricingBasis: '$0.30/1M input + $2.50/1M output tokens',
-  }
+
+  throw new Error(lastError)
 }
 
 async function callOpenAI(apiKey: string, payloadJson: string) {
