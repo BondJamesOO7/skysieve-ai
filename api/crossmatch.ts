@@ -1,6 +1,6 @@
-import { runSingleCrossMatch } from './_lib/crossmatch'
-import { evaluateSkepticRules } from './_lib/skeptic'
-import type { SkyCandidate } from './_lib/types'
+import { runSingleCrossMatch } from './_lib/crossmatch.js'
+import { evaluateSkepticRules } from './_lib/skeptic.js'
+import type { SkyCandidate } from './_lib/types.js'
 
 export default async function handler(req: any, res: any) {
   if (req.method !== 'POST' && req.method !== 'GET') {
