@@ -273,7 +273,21 @@ function SkyDomeCanvas({
         ctx.fillText(con.name, first.x + 5, first.y - 4)
       }
 
+      // Live rotating RA radar sweep line on the celestial dome
       const elapsed = (now - start) / 1000
+      const sweepRa = (elapsed * 26) % 360
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)'
+      ctx.lineWidth = 1.6
+      ctx.beginPath()
+      let prevSweepX: number | null = null
+      for (let dec = -85; dec <= 85; dec += 5) {
+        const p = projectAitoff(sweepRa, dec, w, h, centerRa, zoom)
+        if (prevSweepX === null || Math.abs(p.x - prevSweepX) > rx * 0.6) ctx.moveTo(p.x, p.y)
+        else ctx.lineTo(p.x, p.y)
+        prevSweepX = p.x
+      }
+      ctx.stroke()
+
       const pulse = (Math.sin(elapsed * 3.6) + 1) / 2
       for (const c of candidates) {
         const pt = projectAitoff(c.ra, c.dec, w, h, centerRa, zoom)
@@ -605,6 +619,7 @@ function LightCurveChart({ candidate }: { candidate: SkyCandidate }) {
 
 export default function App() {
   const [data, setData] = useState<ScanResponse | null>(null)
+  const [scanError, setScanError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [mode, setMode] = useState<'all' | 'nasa' | 'ztf'>('all')
   const [onlyNoCatalogMatch, setOnlyNoCatalogMatch] = useState(false)
@@ -714,16 +729,26 @@ export default function App() {
 
   const runScan = async (targetMode: 'all' | 'nasa' | 'ztf' = mode) => {
     setLoading(true)
+    setScanError(null)
     try {
       const res = await fetch(`/api/scan?mode=${targetMode}`)
-      const json = (await res.json()) as ScanResponse
+      if (!res.ok) {
+        const errText = await res.text()
+        setScanError(`Sweep failed (HTTP ${res.status}): ${errText.slice(0, 180)}`)
+        return
+      }
+      const json = (await res.json()) as ScanResponse & { error?: string }
       if (json.ok) {
         setData(json)
         if (json.candidates.length > 0) {
           setSelectedId(json.candidates[0].id)
           if (sonarEnabled) playCosmicPing(audioCtxRef, json.candidates[0].skeptic.heuristicScore, true)
         }
+      } else {
+        setScanError(json.error || 'Sweep returned ok=false')
       }
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : 'Network or JSON error calling /api/scan')
     } finally {
       setLoading(false)
     }
@@ -903,6 +928,12 @@ export default function App() {
       </header>
 
       <main style={{ maxWidth: 1320, margin: '0 auto', padding: '18px 16px', display: 'flex', flexDirection: 'column', gap: 18 }}>
+        {scanError && (
+          <div style={{ borderRadius: 12, border: '1px solid rgba(244, 63, 94, 0.5)', background: 'rgba(244, 63, 94, 0.14)', padding: '12px 14px', fontSize: 12, color: '#fecdd3' }}>
+            <strong>Sweep API Error:</strong> {scanError}
+          </div>
+        )}
+
         <section>
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 700, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#7dd3fc' }}>
@@ -1064,6 +1095,10 @@ export default function App() {
             {loading ? (
               <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15,23,42,0.5)', padding: 48, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
                 <Loader2 size={18} style={{ display: 'inline', marginRight: 8 }} /> Querying Scout, ALeRCE, SIMBAD TAP &amp; Gaia DR3 TAP...
+              </div>
+            ) : candidates.length === 0 ? (
+              <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15,23,42,0.5)', padding: 32, textAlign: 'center', color: '#94a3b8', fontSize: 12 }}>
+                {scanError ? 'No candidates loaded due to API error above.' : 'No candidates match the current filter.'}
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 820, overflowY: 'auto', paddingRight: 4 }}>
