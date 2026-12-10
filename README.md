@@ -1,4 +1,6 @@
-# SkySieve AI — Verifiable Astronomical Triage Observatory
+# 🔭 SkySieve AI — Verifiable Astronomical Triage Observatory
+
+**Live Observatory:** https://skysieve-ai-five.vercel.app/
 
 **SkySieve AI** triages live candidates already published by **NASA JPL CNEOS Scout** and **ZTF / ALeRCE**, runs deterministic cross-matching and visibility calculations, and uses an LLM strictly to explain triggered Skeptic rules and draft a concise Reporter dossier from collected evidence.
 
