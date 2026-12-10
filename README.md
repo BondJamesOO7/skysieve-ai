@@ -1,72 +1,20 @@
-# 🔭 SkySieve AI — Autonomous 5-Agent Observatory for Public Sky Archives
+# SkySieve AI — Verifiable Astronomical Triage Observatory
 
-[![Live Observatory](https://shields.io)](https://vercel.app)
-[![License: MIT](https://shields.io)](LICENSE)
-[![Program Target](https://shields.io)](https://macrogrants.com)
+**SkySieve AI** triages live candidates already published by **NASA JPL CNEOS Scout** and **ZTF / ALeRCE**, runs deterministic cross-matching and visibility calculations, and uses an LLM strictly to explain triggered Skeptic rules and draft a concise Reporter dossier from collected evidence.
 
-**SkySieve AI** is an autonomous multi-agent astronomical triage observatory built to continuously scan live public sky streams—**ZTF / ALeRCE (Caltech)** and **NASA JPL CNEOS Scout**—to isolate uncatalogued transients and time-critical Near-Earth Objects (NEOs) before their observation windows close.
+## 5-Stage Pipeline Architecture
 
-> **Core Thesis:** Most newly submitted NEO tracklets and fast optical transients have an observational follow-up window of only **4 to 24 hours** before ephemeris uncertainty grows beyond standard telescope fields of view. SkySieve AI turns frontier LLM reasoning and automated cross-matching into a transparent, token-scalable discovery engine.
-
----
-
-## 🧠 5-Agent Autonomous Swarm Architecture
-
-Every candidate detected in `/api/scan` can be dispatched through a five-stage autonomous reasoning pipeline (`AgentSwarmPanel.tsx`):
-
-1. **Scout Agent (`Ingestion & Photometry`)** — Queries live alerts from **ZTF / ALeRCE** and unconfirmed Minor Planet Center (MPC) tracklets from **NASA JPL CNEOS Scout**, normalizing sexagesimal coordinates (`HH:MM:SS`) into J2000 decimal degrees (`RA / Dec`).
-2. **Cross-Matcher Agent (`Gaia DR3 · Pan-STARRS DR2 · SIMBAD · MPC`)** — Evaluates stationary stellar counterparts within a `3.0"` cone search radius to separate genuinely uncatalogued objects from known catalog sources.
-3. **Orbit Linker & Urgency Agent (`Ephemeris Drift Predictor`)** — Estimates short-arc proper motion, plots `+12h` trajectory vectors on the celestial dome, and computes the remaining **Observation Window (in hours)**.
-4. **Red-Team Skeptic Agent (`Adversarial Falsification`)** — Actively attempts to falsify each candidate against common false-positive modes (LEO/Starlink satellite glints, cosmic-ray streaks, PSF diffraction spikes, CCD crosstalk, and known AGN variability) to assign a **Skeptic Survival Score**.
-5. **Reporter Agent (`IAU / MPC Dossier Synthesis`)** — Compiles a standardized **80-column Minor Planet Center (MPC) astrometry record** alongside a structured JSON evidence dossier and literature links.
-
----
-
-## ✨ Key Capabilities
-
-* **Interactive Aitoff All-Sky Celestial Projection (J2000):** Real-time 60fps `<canvas>` dome featuring the Galactic plane, Ecliptic curve, major constellations (*Orion, Ursa Major, Crux, Scorpius, Cygnus*), drag-to-rotate RA controls, scroll/button zoom (`1.0x–3.2x`), and `+12h` orbital motion vectors.
-* **Multi-Spectrum FITS Cutouts (`CDS Hips2FITS`):** Instant sky cutouts centered on candidate coordinates (`0.18°` FOV) across **Optical (DSS2)**, **Infrared (2MASS)**, and **Ultraviolet (GALEX GR6/7)**.
-* **Photometric Epoch Light Curves:** Automated epoch brightness visualization highlighting peak flare/detection events.
-* **One-Click Scientific Export & External Tools:**
-  * Copy or download **IAU MPC 80-column astrometry (`.txt`)**
-  * Export complete **JSON Evidence Dossiers**
-  * Direct coordinate deep-links to **ALeRCE / JPL Scout**, **Stellarium Web**, and **arXiv (`astro-ph`)**
-* **Optional Web Audio Cosmic Sonar:** Real-time audio telemetry modulated by candidate anomaly scores.
-
----
-
-## 📈 Compute & Token Scaling Law — `f(dollars) → Archival Discoveries`
-
-SkySieve AI is engineered around a predictable compute-to-discovery scaling curve (~7,140 sky epochs triaged per `$1` of frontier model tokens and serverless workers):
-
-| Grant Tier | Epochs / Tracklets Triaged | Estimated High-Confidence Survivors | Operational Scope |
+| Stage | What the code actually does | Uses LLM? | Verification Links |
 | :--- | :--- | :--- | :--- |
-| **$500** | ~3,570,000 objects | ~64,000 candidates | Continuous ZTF + NASA JPL Scout polling & basic triage |
-| **$1,500** | ~10,710,000 objects | ~192,000 candidates | Full 5-agent swarm + Gaia/Pan-STARRS cross-match + Red-Team Skeptic |
-| **$5,000** | ~35,700,000 objects | ~642,000 candidates | 24/7 autonomous overnight runs + automated MPC-80 submission pipeline |
-| **$25,000** | ~178,500,000 objects | ~3,210,000 candidates | Historical archival re-mining (DECam / TESS / ZTF DR) for slow-moving TNOs & dwarf planet candidates |
+| **1. Scout** | Polls JPL Scout (Mode S + Mode E ephemeris) and ALeRCE v1 (`/objects` + `/detections`), separating Scout `H` and `V` magnitudes and plotting only real detections. | No | Scout API, Scout Web, ALeRCE Web, ALeRCE Detections/Probabilities |
+| **2. Cross-Match** | Runs real 3.0″ cone searches against **SIMBAD TAP** and **ESA Gaia DR3 TAP** with caching, rate-limit handling, and explicit `"not run"` reporting if skipped/failed. | No | Direct SIMBAD web & TAP JSON URLs; Gaia DR3 TAP query URL |
+| **3. Orbit Linker** | Uses `astronomy-engine` to compute `+12h` RA/Dec from real directional motion (`dRA`, `dDec`), plus local target altitude, Sun twilight, Moon phase/separation, and 24h dark observability for the observer's coordinates. | No | Step-by-step calculation notes in UI |
+| **4. Skeptic** | Evaluates deterministic rules: detection count, ALeRCE Real/Bogus (`rb`/`drb`), astrometric RMS/arc or scatter, and SIMBAD/Gaia coincidence. | **Explainer only** (from rule JSON) | Per-rule verification URLs |
+| **5. Reporter** | Drafts a short dossier strictly from structured evidence collected by Stages 1–4. | **Writer only** (from evidence JSON) | Real prompt/completion token counts & cost logged |
 
----
+## Status and Limitations
 
-## 🛠️ Tech Stack & Local Setup
-
-* **Frontend:** React 18, TypeScript, Vite, Lucide Icons, HTML5 Canvas & Web Audio API
-* **Backend:** Vercel Serverless Functions (`/api/scan`) querying live public astronomy APIs
-* **Deployment:** https://skysieve-ai-five.vercel.app/
-
-### Run Locally
-
-```bash
-git clone https://github.com/BondJamesOO7/skysieve-ai.git
-cd skysieve-ai
-npm install
-npm run dev
-```
-
----
-
-## 📬 Contact & Grant Submission
-
-Built by **BondJamesOO7** for the **Claudestronomy / Macrogrants** initiative.
-* **Live Demo:** https://skysieve-ai-five.vercel.app/
-* **Repository:** https://github.com/BondJamesOO7/skysieve-ai/
+- Prioritizes candidates already published by **NASA JPL Scout** and **ZTF / ALeRCE**.
+- **Does not confirm discoveries** and **cannot submit observations to the Minor Planet Center (MPC)**.
+- Does **not** run Pan-STARRS TAP queries, MPC checker, or LEO satellite orbital propagation.
+- Compute & Token Scaling estimates are labeled **Projection (not measured)** unless backed by actual logged LLM calls in the current session.
