@@ -12,7 +12,7 @@ export const config = {
 }
 
 const DETAIL_CACHE_TTL_MS = 10 * 60 * 1000
-const scoutEphemerisCache = new Map<string, { expiresAt: number; data: ScoutEphMedian | null }>()
+const scoutEphemerisCache = new Map<string, { expiresAt: number; data: ScoutEphFetchResult }>()
 const alerceDetectionsCache = new Map<string, { expiresAt: number; data: ALeRCEDetectionRow[] | null }>()
 
 interface ScoutEphMedian {
@@ -25,6 +25,11 @@ interface ScoutEphMedian {
   vmag: number | null
   elong: number | null
   moon: number | null
+}
+
+interface ScoutEphFetchResult {
+  median: ScoutEphMedian | null
+  statusNote: string
 }
 
 interface ALeRCEDetectionRow {
@@ -97,46 +102,65 @@ async function fetchJsonTimeout<T>(url: string, timeoutMs = 3000): Promise<T | n
   }
 }
 
-async function fetchScoutEphemeris(tdes: string): Promise<ScoutEphMedian | null> {
+async function fetchScoutEphemeris(tdes: string): Promise<ScoutEphFetchResult> {
   const cached = scoutEphemerisCache.get(tdes)
   if (cached && cached.expiresAt > Date.now()) return cached.data
 
   const url = `https://ssd-api.jpl.nasa.gov/scout.api?tdes=${encodeURIComponent(tdes)}&eph-start=now&n-orbits=200`
-  const json = await fetchJsonTimeout<{
-    eph?: Array<{
-      median?: {
-        ra?: string | number
-        dec?: string | number
-        dra?: string | number
-        ddec?: string | number
-        rate?: string | number
-        pa?: string | number
-        vmag?: string | number
-        elong?: string | number
-        moon?: string | number
-      }
-    }>
-  }>(url, 4500)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 5500)
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'SkySieve-AI/0.2' },
+    })
+    if (!res.ok) {
+      return { median: null, statusNote: `Mode E HTTP ${res.status}` }
+    }
+    const json = (await res.json()) as {
+      error?: string
+      eph?: Array<{
+        median?: {
+          ra?: string | number
+          dec?: string | number
+          dra?: string | number
+          ddec?: string | number
+          rate?: string | number
+          pa?: string | number
+          vmag?: string | number
+          elong?: string | number
+          moon?: string | number
+        }
+      }>
+    }
+    if (json.error) {
+      return { median: null, statusNote: `Mode E error: ${json.error}` }
+    }
+    const med = json?.eph?.[0]?.median
+    if (!med) {
+      return { median: null, statusNote: 'Mode E returned no eph[0].median' }
+    }
 
-  const med = json?.eph?.[0]?.median
-  if (!med) {
-    scoutEphemerisCache.set(tdes, { expiresAt: Date.now() + 2 * 60 * 1000, data: null })
-    return null
+    const parsed: ScoutEphMedian = {
+      ra: parseRaDegrees(med.ra),
+      dec: parseDecDegrees(med.dec),
+      dra: toFiniteNumber(med.dra),
+      ddec: toFiniteNumber(med.ddec),
+      rate: toFiniteNumber(med.rate),
+      pa: toFiniteNumber(med.pa),
+      vmag: toFiniteNumber(med.vmag),
+      elong: toFiniteNumber(med.elong),
+      moon: toFiniteNumber(med.moon),
+    }
+    const result: ScoutEphFetchResult = { median: parsed, statusNote: 'ok' }
+    scoutEphemerisCache.set(tdes, { expiresAt: Date.now() + DETAIL_CACHE_TTL_MS, data: result })
+    return result
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError'
+    return { median: null, statusNote: isAbort ? 'Mode E request timed out (>5.5s)' : 'Mode E network error' }
+  } finally {
+    clearTimeout(timer)
   }
-
-  const parsed: ScoutEphMedian = {
-    ra: parseRaDegrees(med.ra),
-    dec: parseDecDegrees(med.dec),
-    dra: toFiniteNumber(med.dra),
-    ddec: toFiniteNumber(med.ddec),
-    rate: toFiniteNumber(med.rate),
-    pa: toFiniteNumber(med.pa),
-    vmag: toFiniteNumber(med.vmag),
-    elong: toFiniteNumber(med.elong),
-    moon: toFiniteNumber(med.moon),
-  }
-  scoutEphemerisCache.set(tdes, { expiresAt: Date.now() + DETAIL_CACHE_TTL_MS, data: parsed })
-  return parsed
 }
 
 async function fetchAlerceDetections(oid: string): Promise<ALeRCEDetectionRow[] | null> {
@@ -209,14 +233,15 @@ async function fetchNasaNeoScout(limit = 5): Promise<Omit<SkyCandidate, 'crossMa
       uncP1?: string | number
       elong?: string | number
     }>
-  }>(summaryUrl, 3000)
+  }>(summaryUrl, 3200)
 
   const rows = Array.isArray(json?.data) ? json.data.slice(0, limit) : []
   if (rows.length === 0) return []
 
-  return mapWithConcurrency(rows, 5, async (row) => {
+  return mapWithConcurrency(rows, 2, async (row) => {
     const name = String(row.objectName || 'NEOCP-UNKNOWN')
-    const eph = await fetchScoutEphemeris(name)
+    const ephRes = await fetchScoutEphemeris(name)
+    const eph = ephRes.median
 
     const ra = eph ? eph.ra : parseRaDegrees(row.ra)
     const dec = eph ? eph.dec : parseDecDegrees(row.dec)
@@ -252,7 +277,7 @@ async function fetchNasaNeoScout(limit = 5): Promise<Omit<SkyCandidate, 'crossMa
         paDeg: null,
         dRaArcsecMin: null,
         dDecArcsecMin: null,
-        note: `Scout summary rate ${summaryRate}"/min available, but Mode E PA/dRA/dDec was not returned; +12h direction cannot be inferred.`,
+        note: `Scout summary rate ${summaryRate}"/min available (${ephRes.statusNote}); +12h direction cannot be inferred without Mode E dRA/dDec.`,
       }
     } else {
       motion = {
@@ -262,7 +287,7 @@ async function fetchNasaNeoScout(limit = 5): Promise<Omit<SkyCandidate, 'crossMa
         paDeg: null,
         dRaArcsecMin: null,
         dDecArcsecMin: null,
-        note: 'No velocity vector available from Scout.',
+        note: `No velocity vector available from Scout (${ephRes.statusNote}).`,
       }
     }
 
