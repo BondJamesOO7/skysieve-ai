@@ -3,8 +3,13 @@ import type { CatalogQueryResult, CrossMatchBundle, GaiaMatch, SimbadMatch } fro
 const RADIUS_ARCSEC = 3
 const RADIUS_DEG = RADIUS_ARCSEC / 3600
 const CACHE_TTL_MS = 30 * 60 * 1000
-const BATCH_TIMEOUT_MS = 4000
+const BATCH_TIMEOUT_MS = 4200
 const SINGLE_TIMEOUT_MS = 11000
+
+const BROWSER_LIKE_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (compatible; SkySieveAI/0.2; +https://skysieve-ai-five.vercel.app)',
+  Accept: 'application/json, text/plain, text/html, */*',
+}
 
 interface CacheEntry {
   expiresAt: number
@@ -42,7 +47,9 @@ export function buildSimbadUrls(ra: number, dec: number) {
   const coordSign = dec >= 0 ? '%2B' : ''
   const harvardWebUrl = `https://simbad.cfa.harvard.edu/simbad/sim-coo?Coord=${raStr}+${coordSign}${decStr}&Radius=${RADIUS_ARCSEC}&Radius.unit=arcsec`
   const harvardAsciiUrl = `${harvardWebUrl}&output.format=ASCII`
-  return { idiaTapUrl, harvardWebUrl, harvardAsciiUrl }
+  const script = `format object "%IDLIST(1) | %OTYPE | %COO(d;A) | %COO(d;D)"\nquery coo ${raStr} ${dec >= 0 ? `+${decStr}` : decStr} radius=${RADIUS_ARCSEC}s`
+  const harvardScriptUrl = `https://simbad.cfa.harvard.edu/simbad/sim-script?script=${encodeURIComponent(script)}`
+  return { idiaTapUrl, harvardWebUrl, harvardAsciiUrl, harvardScriptUrl }
 }
 
 export function buildGaiaUrls(ra: number, dec: number, mirrorIdx = 0) {
@@ -72,15 +79,13 @@ function parseTapRows(payload: TapJsonPayload): Array<Record<string, unknown>> {
   })
 }
 
-async function fetchTapGet(url: string, timeoutMs: number): Promise<Response> {
+async function fetchWithHeaders(url: string, timeoutMs: number): Promise<Response> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
     return await fetch(url, {
       signal: controller.signal,
-      headers: {
-        'User-Agent': 'SkySieve-AI/0.2',
-      },
+      headers: BROWSER_LIKE_HEADERS,
     })
   } finally {
     clearTimeout(timer)
@@ -95,7 +100,6 @@ function parseHarvardSimbadAscii(text: string, ra: number, dec: number): { ok: b
   }
 
   const matches: SimbadMatch[] = []
-  // Single-object format: "Object <id>  ---  <otype>  ---  Coordinates..."
   const singleMatch = trimmed.match(/^Object\s+(.+?)\s+---\s+(.+?)\s+---/m)
   if (singleMatch) {
     matches.push({
@@ -108,13 +112,11 @@ function parseHarvardSimbadAscii(text: string, ra: number, dec: number): { ok: b
     return { ok: true, matches }
   }
 
-  // Multi-object pipe-separated ASCII table
   const lines = trimmed.split('\n').map((l) => l.trim())
   for (const line of lines) {
     if (!line || line.startsWith('#') || line.startsWith('---') || line.startsWith('Number of') || line.startsWith('C.D.S.') || line.startsWith('!')) continue
     if (line.includes('|')) {
       const cols = line.split('|').map((c) => c.trim())
-      // Typical columns: # | dist(asec) | identifier | typ | ...
       if (cols.length >= 4 && /^\d+$/.test(cols[0])) {
         const sep = Number(cols[1])
         matches.push({
@@ -134,15 +136,44 @@ function parseHarvardSimbadAscii(text: string, ra: number, dec: number): { ok: b
   return { ok: false, matches: [] }
 }
 
+function parseHarvardSimbadScript(text: string, ra: number, dec: number): { ok: boolean; matches: SimbadMatch[] } {
+  if (!text.includes('::data::')) return { ok: false, matches: [] }
+  const dataSection = text.split('::data::')[1]?.split('::')[0] ?? ''
+  const lines = dataSection
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('::'))
+
+  if (lines.length === 0) return { ok: true, matches: [] }
+
+  const matches: SimbadMatch[] = []
+  for (const line of lines) {
+    const parts = line.split('|').map((p) => p.trim())
+    if (parts.length >= 2) {
+      const mRa = parts[2] ? Number(parts[2]) : ra
+      const mDec = parts[3] ? Number(parts[3]) : dec
+      const sep = Number.isFinite(mRa) && Number.isFinite(mDec) ? haversineArcsec(ra, dec, mRa, mDec) : 0
+      matches.push({
+        mainId: parts[0] || 'Unknown',
+        otype: parts[1] || 'Unknown',
+        ra: Number.isFinite(mRa) ? mRa : ra,
+        dec: Number.isFinite(mDec) ? mDec : dec,
+        sepArcsec: sep,
+      })
+    }
+  }
+  return { ok: true, matches: matches.sort((a, b) => a.sepArcsec - b.sepArcsec) }
+}
+
 async function querySimbad(ra: number, dec: number, timeoutMs: number): Promise<CatalogQueryResult<SimbadMatch>> {
   const nowUtc = new Date().toISOString()
-  const { idiaTapUrl, harvardWebUrl, harvardAsciiUrl } = buildSimbadUrls(ra, dec)
+  const { idiaTapUrl, harvardWebUrl, harvardAsciiUrl, harvardScriptUrl } = buildSimbadUrls(ra, dec)
+  const attempts: string[] = []
   let lastReason = 'network_error'
-  let lastSummary = 'SIMBAD mirrors failed'
 
-  // 1. Try IDIA South Africa official SIMBAD TAP (ADQL JSON via GET)
+  // 1. Try IDIA South Africa official SIMBAD TAP (ADQL JSON)
   try {
-    const res = await fetchTapGet(idiaTapUrl, timeoutMs)
+    const res = await fetchWithHeaders(idiaTapUrl, timeoutMs)
     if (res.ok) {
       const json = (await res.json()) as TapJsonPayload
       const parsed = parseTapRows(json)
@@ -175,17 +206,17 @@ async function querySimbad(ra: number, dec: number, timeoutMs: number): Promise<
             : '0 rows within 3.0" (IDIA TAP)',
       }
     }
-    lastReason = res.status === 429 || res.status === 503 ? `rate_limited_http_${res.status}` : `http_${res.status}`
-    lastSummary = `HTTP ${res.status} (IDIA TAP)`
+    lastReason = `idia_http_${res.status}`
+    attempts.push(`IDIA HTTP ${res.status}`)
   } catch (err) {
     const isAbort = err instanceof Error && err.name === 'AbortError'
-    lastReason = isAbort ? 'timeout' : 'network_error'
-    lastSummary = isAbort ? 'IDIA TAP timed out' : 'IDIA TAP network error'
+    lastReason = isAbort ? 'idia_timeout' : 'idia_network_error'
+    attempts.push(isAbort ? 'IDIA timeout' : 'IDIA net err')
   }
 
-  // 2. Fallback to Harvard CfA SIMBAD cone search (fast US mirror)
+  // 2. Fallback to Harvard CfA sim-coo ASCII
   try {
-    const res = await fetchTapGet(harvardAsciiUrl, timeoutMs)
+    const res = await fetchWithHeaders(harvardAsciiUrl, timeoutMs)
     if (res.ok) {
       const text = await res.text()
       const parsed = parseHarvardSimbadAscii(text, ra, dec)
@@ -205,13 +236,46 @@ async function querySimbad(ra: number, dec: number, timeoutMs: number): Promise<
               : '0 objects within 3.0" (Harvard CfA)',
         }
       }
+      attempts.push('Harvard sim-coo unparsed')
+    } else {
+      lastReason = `harvard_coo_http_${res.status}`
+      attempts.push(`Harvard sim-coo HTTP ${res.status}`)
     }
-    lastReason = `http_${res.status}`
-    lastSummary = `HTTP ${res.status} (Harvard CfA)`
   } catch (err) {
     const isAbort = err instanceof Error && err.name === 'AbortError'
-    lastReason = isAbort ? 'timeout' : 'network_error'
-    lastSummary = isAbort ? 'Harvard CfA timed out' : 'Harvard CfA network error'
+    attempts.push(isAbort ? 'Harvard sim-coo timeout' : 'Harvard sim-coo net err')
+  }
+
+  // 3. Fallback to Harvard CfA sim-script
+  try {
+    const res = await fetchWithHeaders(harvardScriptUrl, timeoutMs)
+    if (res.ok) {
+      const text = await res.text()
+      const parsed = parseHarvardSimbadScript(text, ra, dec)
+      if (parsed.ok) {
+        return {
+          catalog: 'SIMBAD',
+          status: parsed.matches.length > 0 ? 'match' : 'no_match',
+          radiusArcsec: RADIUS_ARCSEC,
+          queryUrl: harvardScriptUrl,
+          browserUrl: harvardWebUrl,
+          queriedAtUtc: nowUtc,
+          matchCount: parsed.matches.length,
+          matches: parsed.matches,
+          rawSummary:
+            parsed.matches.length > 0
+              ? parsed.matches.map((m) => `${m.mainId} [${m.otype}] (${m.sepArcsec}")`).join('; ')
+              : '0 objects within 3.0" (Harvard sim-script)',
+        }
+      }
+      attempts.push('Harvard sim-script unparsed')
+    } else {
+      lastReason = `harvard_script_http_${res.status}`
+      attempts.push(`Harvard sim-script HTTP ${res.status}`)
+    }
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError'
+    attempts.push(isAbort ? 'Harvard sim-script timeout' : 'Harvard sim-script net err')
   }
 
   return {
@@ -224,7 +288,7 @@ async function querySimbad(ra: number, dec: number, timeoutMs: number): Promise<
     queriedAtUtc: nowUtc,
     matchCount: 0,
     matches: [],
-    rawSummary: lastSummary,
+    rawSummary: attempts.join(' · '),
   }
 }
 
@@ -238,7 +302,7 @@ async function queryGaia(ra: number, dec: number, timeoutMs: number): Promise<Ca
     const { queryUrl, browserUrl } = buildGaiaUrls(ra, dec, i)
     lastUrls = { queryUrl, browserUrl }
     try {
-      const res = await fetchTapGet(queryUrl, timeoutMs)
+      const res = await fetchWithHeaders(queryUrl, timeoutMs)
       if (res.status === 429 || res.status === 503) {
         lastReason = `rate_limited_http_${res.status}`
         lastSummary = `HTTP ${res.status} from Gaia mirror ${i + 1}`
