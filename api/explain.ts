@@ -1,4 +1,4 @@
-import type { ExplainResponse, SkyCandidate } from './_lib/types'
+import type { ExplainResponse, SkyCandidate } from './_lib/types.js'
 
 interface VisibilityContext {
   observerLabel: string
@@ -14,7 +14,11 @@ interface VisibilityContext {
   projectedPlus12hDec: number | null
 }
 
-function buildDeterministicFallback(candidate: SkyCandidate, vis?: VisibilityContext): {
+function buildDeterministicFallback(
+  candidate: SkyCandidate,
+  vis: VisibilityContext | undefined,
+  reasonLabel: string,
+): {
   skepticExplanation: string
   reporterDossier: string
 } {
@@ -32,7 +36,7 @@ function buildDeterministicFallback(candidate: SkyCandidate, vis?: VisibilityCon
     : 'Local visibility computed client-side.'
 
   return {
-    skepticExplanation: `Deterministic rule summary (no LLM API key configured): ${firedSummary}. Heuristic score ${candidate.skeptic.heuristicScore}/100.`,
+    skepticExplanation: `Deterministic rule summary (${reasonLabel}): ${firedSummary}. Heuristic score ${candidate.skeptic.heuristicScore}/100.`,
     reporterDossier: `${candidate.id} [${candidate.archive} · ${candidate.classification}] at RA ${candidate.ra}°, Dec ${candidate.dec}° (${magText}, ${candidate.detections} obs). SIMBAD: ${candidate.crossMatch.simbad.status} (${candidate.crossMatch.simbad.rawSummary}). Gaia DR3: ${candidate.crossMatch.gaia.status} (${candidate.crossMatch.gaia.rawSummary}). ${visText} Note: unconfirmed catalog candidate; cannot confirm discovery or submit to MPC.`,
   }
 }
@@ -91,21 +95,26 @@ async function callGemini(apiKey: string, payloadJson: string) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+      system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
       contents: [{ role: 'user', parts: [{ text: payloadJson }] }],
       generationConfig: {
         temperature: 0.1,
+        maxOutputTokens: 1024,
         responseMimeType: 'application/json',
       },
     }),
   })
-  if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`)
+  if (!res.ok) {
+    const errBody = await res.text()
+    throw new Error(`Gemini HTTP ${res.status}: ${errBody.slice(0, 160)}`)
+  }
   const data = (await res.json()) as {
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
     usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number }
   }
-  const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}'
-  const parsed = JSON.parse(text) as { skepticExplanation?: string; reporterDossier?: string }
+  const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}'
+  const jsonSlice = rawText.slice(rawText.indexOf('{'), rawText.lastIndexOf('}') + 1) || '{}'
+  const parsed = JSON.parse(jsonSlice) as { skepticExplanation?: string; reporterDossier?: string }
   const promptTokens = data.usageMetadata?.promptTokenCount ?? 0
   const completionTokens = data.usageMetadata?.candidatesTokenCount ?? 0
   const totalTokens = data.usageMetadata?.totalTokenCount ?? promptTokens + completionTokens
@@ -140,7 +149,10 @@ async function callOpenAI(apiKey: string, payloadJson: string) {
       ],
     }),
   })
-  if (!res.ok) throw new Error(`OpenAI HTTP ${res.status}`)
+  if (!res.ok) {
+    const errBody = await res.text()
+    throw new Error(`OpenAI HTTP ${res.status}: ${errBody.slice(0, 160)}`)
+  }
   const data = (await res.json()) as {
     choices?: Array<{ message?: { content?: string } }>
     usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number }
@@ -180,7 +192,10 @@ async function callAnthropic(apiKey: string, payloadJson: string) {
       messages: [{ role: 'user', content: payloadJson }],
     }),
   })
-  if (!res.ok) throw new Error(`Anthropic HTTP ${res.status}`)
+  if (!res.ok) {
+    const errBody = await res.text()
+    throw new Error(`Anthropic HTTP ${res.status}: ${errBody.slice(0, 160)}`)
+  }
   const data = (await res.json()) as {
     content?: Array<{ text?: string }>
     usage?: { input_tokens?: number; output_tokens?: number }
@@ -215,12 +230,12 @@ export default async function handler(req: any, res: any) {
     return res.status(400).json({ ok: false, error: 'Missing candidate payload' })
   }
 
-  const fallback = buildDeterministicFallback(candidate, visibility)
-  const geminiKey = process.env.GEMINI_API_KEY
-  const openaiKey = process.env.OPENAI_API_KEY
-  const anthropicKey = process.env.ANTHROPIC_API_KEY
+  const geminiKey = process.env.GEMINI_API_KEY?.trim()
+  const openaiKey = process.env.OPENAI_API_KEY?.trim()
+  const anthropicKey = process.env.ANTHROPIC_API_KEY?.trim()
 
   if (!geminiKey && !openaiKey && !anthropicKey) {
+    const fallback = buildDeterministicFallback(candidate, visibility, 'no LLM API key configured in Vercel env')
     const out: ExplainResponse = {
       ok: true,
       candidateId: candidate.id,
@@ -248,6 +263,7 @@ export default async function handler(req: any, res: any) {
         ? await callOpenAI(openaiKey, payloadJson)
         : await callAnthropic(anthropicKey!, payloadJson)
 
+    const fallback = buildDeterministicFallback(candidate, visibility, 'LLM partial response')
     const out: ExplainResponse = {
       ok: true,
       candidateId: candidate.id,
@@ -266,13 +282,15 @@ export default async function handler(req: any, res: any) {
     }
     return res.status(200).json(out)
   } catch (err) {
+    const msg = err instanceof Error ? err.message : 'LLM request failed'
+    const fallback = buildDeterministicFallback(candidate, visibility, `LLM error: ${msg}`)
     const out: ExplainResponse = {
       ok: true,
       candidateId: candidate.id,
       llmStatus: 'error',
       provider: geminiKey ? 'Google Gemini' : openaiKey ? 'OpenAI' : 'Anthropic',
       model: null,
-      errorMessage: err instanceof Error ? err.message : 'LLM request failed',
+      errorMessage: msg,
       skepticExplanation: fallback.skepticExplanation,
       reporterDossier: fallback.reporterDossier,
       usage: {
@@ -280,7 +298,7 @@ export default async function handler(req: any, res: any) {
         completionTokens: 0,
         totalTokens: 0,
         measuredCostUsd: 0,
-        pricingBasis: 'LLM call failed (0 tokens billed)',
+        pricingBasis: `LLM call failed: ${msg}`,
       },
     }
     return res.status(200).json(out)
