@@ -1,0 +1,288 @@
+import type { ExplainResponse, SkyCandidate } from './_lib/types'
+
+interface VisibilityContext {
+  observerLabel: string
+  latitude: number
+  longitude: number
+  targetAltNowDeg: number | null
+  sunAltNowDeg: number | null
+  moonAltNowDeg: number | null
+  moonIlluminationPct: number | null
+  moonSeparationDeg: number | null
+  darkObservableHoursNext24h: number | null
+  projectedPlus12hRa: number | null
+  projectedPlus12hDec: number | null
+}
+
+function buildDeterministicFallback(candidate: SkyCandidate, vis?: VisibilityContext): {
+  skepticExplanation: string
+  reporterDossier: string
+} {
+  const firedSummary = candidate.skeptic.rules
+    .map((r) => `${r.label}: ${r.status} (${r.value})`)
+    .join('; ')
+
+  const magText =
+    candidate.archive === 'NASA JPL Scout'
+      ? `H=${candidate.absoluteMagnitudeH ?? 'n/a'} mag (absolute), V=${candidate.apparentMagnitude ?? 'n/a'} mag (apparent)`
+      : `${candidate.apparentMagnitudeBand ?? 'mag'}=${candidate.apparentMagnitude ?? 'n/a'} mag`
+
+  const visText = vis
+    ? `Observer ${vis.observerLabel} (${vis.latitude.toFixed(2)}°, ${vis.longitude.toFixed(2)}°): target alt ${vis.targetAltNowDeg?.toFixed(1) ?? 'n/a'}°, Sun alt ${vis.sunAltNowDeg?.toFixed(1) ?? 'n/a'}°, Moon sep ${vis.moonSeparationDeg?.toFixed(1) ?? 'n/a'}°, dark observable hours next 24h: ${vis.darkObservableHoursNext24h?.toFixed(1) ?? 'n/a'}h.`
+    : 'Local visibility computed client-side.'
+
+  return {
+    skepticExplanation: `Deterministic rule summary (no LLM API key configured): ${firedSummary}. Heuristic score ${candidate.skeptic.heuristicScore}/100.`,
+    reporterDossier: `${candidate.id} [${candidate.archive} · ${candidate.classification}] at RA ${candidate.ra}°, Dec ${candidate.dec}° (${magText}, ${candidate.detections} obs). SIMBAD: ${candidate.crossMatch.simbad.status} (${candidate.crossMatch.simbad.rawSummary}). Gaia DR3: ${candidate.crossMatch.gaia.status} (${candidate.crossMatch.gaia.rawSummary}). ${visText} Note: unconfirmed catalog candidate; cannot confirm discovery or submit to MPC.`,
+  }
+}
+
+function buildPromptPayload(candidate: SkyCandidate, vis?: VisibilityContext) {
+  return {
+    candidateId: candidate.id,
+    archive: candidate.archive,
+    classification: candidate.classification,
+    coordinatesJ2000: { raDeg: candidate.ra, decDeg: candidate.dec },
+    photometry: {
+      apparentMagnitude: candidate.apparentMagnitude,
+      apparentBand: candidate.apparentMagnitudeBand,
+      absoluteMagnitudeH: candidate.absoluteMagnitudeH,
+    },
+    detections: candidate.detections,
+    lastSeenUtc: candidate.lastSeenUtc,
+    scoutMetrics: candidate.scoutMetrics,
+    ztfMetrics: candidate.ztfMetrics,
+    motion: candidate.motion,
+    crossMatch3Arcsec: {
+      simbad: {
+        status: candidate.crossMatch.simbad.status,
+        reason: candidate.crossMatch.simbad.reason ?? null,
+        matches: candidate.crossMatch.simbad.matches,
+      },
+      gaiaDr3: {
+        status: candidate.crossMatch.gaia.status,
+        reason: candidate.crossMatch.gaia.reason ?? null,
+        matches: candidate.crossMatch.gaia.matches,
+      },
+    },
+    skepticRulesFired: candidate.skeptic.rules.map((r) => ({
+      rule: r.label,
+      status: r.status,
+      value: r.value,
+      threshold: r.threshold,
+    })),
+    heuristicScore: candidate.skeptic.heuristicScore,
+    visibility: vis ?? null,
+  }
+}
+
+const SYSTEM_PROMPT = `You are two strict astronomical triage assistants (Skeptic Explainer and Reporter) working ONLY from the structured JSON evidence provided by deterministic code.
+RULES:
+1. NEVER invent, guess, or extrapolate any check result, sigma value, satellite check, Pan-STARRS result, MPC clearance, or magnitude not explicitly present in the input JSON.
+2. If any query has status "not_run" or a field is null, explicitly state that it was not run or unavailable.
+3. Keep Scout absolute magnitude H and apparent V magnitude separate.
+4. State clearly in the dossier if a candidate is unconfirmed and requires independent follow-up.
+5. Respond ONLY with valid JSON: {"skepticExplanation": string, "reporterDossier": string}, max 90 words each.`
+
+async function callGemini(apiKey: string, payloadJson: string) {
+  const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash'
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+      contents: [{ role: 'user', parts: [{ text: payloadJson }] }],
+      generationConfig: {
+        temperature: 0.1,
+        responseMimeType: 'application/json',
+      },
+    }),
+  })
+  if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`)
+  const data = (await res.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number }
+  }
+  const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}'
+  const parsed = JSON.parse(text) as { skepticExplanation?: string; reporterDossier?: string }
+  const promptTokens = data.usageMetadata?.promptTokenCount ?? 0
+  const completionTokens = data.usageMetadata?.candidatesTokenCount ?? 0
+  const totalTokens = data.usageMetadata?.totalTokenCount ?? promptTokens + completionTokens
+  const measuredCostUsd = (promptTokens * 0.30 + completionTokens * 2.50) / 1_000_000
+  return {
+    provider: 'Google Gemini',
+    model,
+    parsed,
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    measuredCostUsd,
+    pricingBasis: '$0.30/1M input + $2.50/1M output tokens',
+  }
+}
+
+async function callOpenAI(apiKey: string, payloadJson: string) {
+  const model = process.env.OPENAI_MODEL || 'gpt-4o-mini'
+  const res = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      temperature: 0.1,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'user', content: payloadJson },
+      ],
+    }),
+  })
+  if (!res.ok) throw new Error(`OpenAI HTTP ${res.status}`)
+  const data = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>
+    usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number }
+  }
+  const text = data.choices?.[0]?.message?.content || '{}'
+  const parsed = JSON.parse(text) as { skepticExplanation?: string; reporterDossier?: string }
+  const promptTokens = data.usage?.prompt_tokens ?? 0
+  const completionTokens = data.usage?.completion_tokens ?? 0
+  const totalTokens = data.usage?.total_tokens ?? promptTokens + completionTokens
+  const measuredCostUsd = (promptTokens * 0.15 + completionTokens * 0.60) / 1_000_000
+  return {
+    provider: 'OpenAI',
+    model,
+    parsed,
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    measuredCostUsd,
+    pricingBasis: '$0.15/1M input + $0.60/1M output tokens',
+  }
+}
+
+async function callAnthropic(apiKey: string, payloadJson: string) {
+  const model = process.env.ANTHROPIC_MODEL || 'claude-3-5-haiku-latest'
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model,
+      max_tokens: 400,
+      temperature: 0.1,
+      system: SYSTEM_PROMPT,
+      messages: [{ role: 'user', content: payloadJson }],
+    }),
+  })
+  if (!res.ok) throw new Error(`Anthropic HTTP ${res.status}`)
+  const data = (await res.json()) as {
+    content?: Array<{ text?: string }>
+    usage?: { input_tokens?: number; output_tokens?: number }
+  }
+  const raw = data.content?.[0]?.text || '{}'
+  const jsonSlice = raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1) || '{}'
+  const parsed = JSON.parse(jsonSlice) as { skepticExplanation?: string; reporterDossier?: string }
+  const promptTokens = data.usage?.input_tokens ?? 0
+  const completionTokens = data.usage?.output_tokens ?? 0
+  const totalTokens = promptTokens + completionTokens
+  const measuredCostUsd = (promptTokens * 0.80 + completionTokens * 4.00) / 1_000_000
+  return {
+    provider: 'Anthropic',
+    model,
+    parsed,
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    measuredCostUsd,
+    pricingBasis: '$0.80/1M input + $4.00/1M output tokens',
+  }
+}
+
+export default async function handler(req: any, res: any) {
+  if (req.method !== 'POST') {
+    return res.status(405).json({ ok: false, error: 'Use POST' })
+  }
+
+  const candidate = req.body?.candidate as SkyCandidate | undefined
+  const visibility = req.body?.visibility as VisibilityContext | undefined
+  if (!candidate || !candidate.id) {
+    return res.status(400).json({ ok: false, error: 'Missing candidate payload' })
+  }
+
+  const fallback = buildDeterministicFallback(candidate, visibility)
+  const geminiKey = process.env.GEMINI_API_KEY
+  const openaiKey = process.env.OPENAI_API_KEY
+  const anthropicKey = process.env.ANTHROPIC_API_KEY
+
+  if (!geminiKey && !openaiKey && !anthropicKey) {
+    const out: ExplainResponse = {
+      ok: true,
+      candidateId: candidate.id,
+      llmStatus: 'not_configured',
+      provider: null,
+      model: null,
+      skepticExplanation: fallback.skepticExplanation,
+      reporterDossier: fallback.reporterDossier,
+      usage: {
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        measuredCostUsd: 0,
+        pricingBasis: 'No LLM API key configured (0 tokens used)',
+      },
+    }
+    return res.status(200).json(out)
+  }
+
+  const payloadJson = JSON.stringify(buildPromptPayload(candidate, visibility))
+  try {
+    const result = geminiKey
+      ? await callGemini(geminiKey, payloadJson)
+      : openaiKey
+        ? await callOpenAI(openaiKey, payloadJson)
+        : await callAnthropic(anthropicKey!, payloadJson)
+
+    const out: ExplainResponse = {
+      ok: true,
+      candidateId: candidate.id,
+      llmStatus: 'completed',
+      provider: result.provider,
+      model: result.model,
+      skepticExplanation: result.parsed.skepticExplanation || fallback.skepticExplanation,
+      reporterDossier: result.parsed.reporterDossier || fallback.reporterDossier,
+      usage: {
+        promptTokens: result.promptTokens,
+        completionTokens: result.completionTokens,
+        totalTokens: result.totalTokens,
+        measuredCostUsd: Number(result.measuredCostUsd.toFixed(6)),
+        pricingBasis: result.pricingBasis,
+      },
+    }
+    return res.status(200).json(out)
+  } catch (err) {
+    const out: ExplainResponse = {
+      ok: true,
+      candidateId: candidate.id,
+      llmStatus: 'error',
+      provider: geminiKey ? 'Google Gemini' : openaiKey ? 'OpenAI' : 'Anthropic',
+      model: null,
+      errorMessage: err instanceof Error ? err.message : 'LLM request failed',
+      skepticExplanation: fallback.skepticExplanation,
+      reporterDossier: fallback.reporterDossier,
+      usage: {
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        measuredCostUsd: 0,
+        pricingBasis: 'LLM call failed (0 tokens billed)',
+      },
+    }
+    return res.status(200).json(out)
+  }
+}
