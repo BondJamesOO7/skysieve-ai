@@ -2,15 +2,14 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Check,
-  Clock,
   Compass,
   Copy,
   Cpu,
   Database,
   Filter,
+  Info,
   Loader2,
   Orbit,
-  Play,
   Radar,
   RefreshCw,
   RotateCcw,
@@ -21,49 +20,20 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
-import { computeOrbitProjection } from './components/AgentSwarmPanel'
+import type { ExplainResponse, MeasuredTokenStats, ScanResponse, SkyCandidate } from '../api/_lib/types'
 import { CandidateEvidenceAside } from './components/CandidateEvidenceAside'
-
-interface SkyCandidate {
-  id: string
-  archive: 'ZTF / ALeRCE' | 'NASA JPL Scout'
-  classification: string
-  anomalyScore: number
-  isUncatalogued: boolean
-  ra: number
-  dec: number
-  magnitude: number
-  detections: number
-  lastSeenUtc: string
-  explorerUrl: string
-  agentSummary: string
-  metrics: {
-    rateOfChange: string
-    catalogMatch: string
-    priority: 'HIGH' | 'MEDIUM' | 'LOW'
-  }
-}
-
-interface ScanResponse {
-  ok: boolean
-  scannedAt: string
-  archivesQueried: string[]
-  batchStats: {
-    objectsScanned: number
-    highPriorityAnomalies: number
-    uncataloguedCandidates: number
-    estimatedTokensUsed: number
-    costPerThousandObjectsUsd: number
-    projectedObjectsPer1kGrant: number
-  }
-  candidates: SkyCandidate[]
-}
+import {
+  computePlus12hPosition,
+  DEFAULT_OBSERVATORY,
+  type ObserverLocation,
+  type VisibilityReport,
+} from './lib/astronomy'
 
 const GRANT_TIERS = [
-  { usd: 500, plan: 'Continuous ZTF + Scout Sweep' },
-  { usd: 1500, plan: 'Multi-Agent Cross-Match + Skeptic' },
-  { usd: 5000, plan: '24/7 Overnight Swarm + MPC Pipeline' },
-  { usd: 25000, plan: 'Full Archival TNO/NEO Re-Mining' },
+  { usd: 500, plan: 'ZTF + Scout Polling & Rules' },
+  { usd: 1500, plan: 'Batch TAP Cross-Match + LLM Explainer' },
+  { usd: 5000, plan: 'Continuous Stream Triage (Projected)' },
+  { usd: 25000, plan: 'Archival Re-Mining (Projected)' },
 ] as const
 
 const CONSTELLATIONS: Array<{ name: string; stars: Array<[number, number]> }> = [
@@ -99,7 +69,7 @@ function projectAitoff(
 
 function playCosmicPing(
   audioCtxRef: React.MutableRefObject<AudioContext | null>,
-  anomalyScore: number,
+  score: number,
   isSweep = false,
 ) {
   try {
@@ -114,7 +84,7 @@ function playCosmicPing(
     const now = ctx.currentTime
     const osc = ctx.createOscillator()
     const gain = ctx.createGain()
-    const baseFreq = isSweep ? 320 : 280 + Math.min(100, Math.max(0, anomalyScore)) * 4.4
+    const baseFreq = isSweep ? 320 : 280 + Math.min(100, Math.max(0, score)) * 4.4
     osc.type = 'sine'
     osc.frequency.setValueAtTime(baseFreq, now)
     osc.frequency.exponentialRampToValueAtTime(isSweep ? baseFreq * 1.65 : baseFreq * 0.72, now + 0.32)
@@ -131,6 +101,7 @@ function playCosmicPing(
     // Ignore autoplay restriction
   }
 }
+
 function SkyDomeCanvas({
   candidates,
   selectedId,
@@ -281,6 +252,7 @@ function SkyDomeCanvas({
       }
       ctx.stroke()
       ctx.restore()
+
       ctx.strokeStyle = 'rgba(125, 211, 252, 0.25)'
       ctx.fillStyle = 'rgba(125, 211, 252, 0.45)'
       ctx.font = '10px ui-sans-serif, system-ui, sans-serif'
@@ -302,23 +274,12 @@ function SkyDomeCanvas({
       }
 
       const elapsed = (now - start) / 1000
-      const sweepRa = (elapsed * 26) % 360
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)'
-      ctx.lineWidth = 1.6
-      ctx.beginPath()
-      for (let dec = -85; dec <= 85; dec += 5) {
-        const p = projectAitoff(sweepRa, dec, w, h, centerRa, zoom)
-        if (dec === -85) ctx.moveTo(p.x, p.y)
-        else ctx.lineTo(p.x, p.y)
-      }
-      ctx.stroke()
-
       const pulse = (Math.sin(elapsed * 3.6) + 1) / 2
       for (const c of candidates) {
         const pt = projectAitoff(c.ra, c.dec, w, h, centerRa, zoom)
         const isSelected = c.id === selectedId
         const isHovered = c.id === hoveredId
-        const isHigh = c.metrics.priority === 'HIGH'
+        const isHigh = c.skeptic.priority === 'HIGH'
         const color = isHigh
           ? '#fbbf24'
           : c.archive === 'NASA JPL Scout'
@@ -337,22 +298,24 @@ function SkyDomeCanvas({
           ctx.fill()
         }
 
-        const proj = computeOrbitProjection(c)
-        const nextPt = projectAitoff(proj.nextRa, proj.nextDec, w, h, centerRa, zoom)
-        if (Math.hypot(nextPt.x - pt.x, nextPt.y - pt.y) < rx * 0.45) {
-          ctx.save()
-          ctx.setLineDash([3, 3])
-          ctx.strokeStyle = isSelected ? 'rgba(251, 191, 36, 0.85)' : 'rgba(52, 211, 153, 0.45)'
-          ctx.lineWidth = isSelected ? 1.5 : 1
-          ctx.beginPath()
-          ctx.moveTo(pt.x, pt.y)
-          ctx.lineTo(nextPt.x, nextPt.y)
-          ctx.stroke()
-          ctx.beginPath()
-          ctx.arc(nextPt.x, nextPt.y, isSelected ? 2.5 : 1.6, 0, Math.PI * 2)
-          ctx.fillStyle = isSelected ? '#fbbf24' : '#34d399'
-          ctx.fill()
-          ctx.restore()
+        const proj = computePlus12hPosition(c.ra, c.dec, c.motion)
+        if (proj.available && proj.nextRaDeg !== null && proj.nextDecDeg !== null && (proj.dRaDeg12h !== 0 || proj.dDecDeg12h !== 0)) {
+          const nextPt = projectAitoff(proj.nextRaDeg, proj.nextDecDeg, w, h, centerRa, zoom)
+          if (Math.hypot(nextPt.x - pt.x, nextPt.y - pt.y) < rx * 0.45) {
+            ctx.save()
+            ctx.setLineDash([3, 3])
+            ctx.strokeStyle = isSelected ? 'rgba(251, 191, 36, 0.85)' : 'rgba(52, 211, 153, 0.55)'
+            ctx.lineWidth = isSelected ? 1.5 : 1
+            ctx.beginPath()
+            ctx.moveTo(pt.x, pt.y)
+            ctx.lineTo(nextPt.x, nextPt.y)
+            ctx.stroke()
+            ctx.beginPath()
+            ctx.arc(nextPt.x, nextPt.y, isSelected ? 2.5 : 1.6, 0, Math.PI * 2)
+            ctx.fillStyle = isSelected ? '#fbbf24' : '#34d399'
+            ctx.fill()
+            ctx.restore()
+          }
         }
 
         ctx.beginPath()
@@ -383,8 +346,8 @@ function SkyDomeCanvas({
           ctx.fillStyle = '#f8fafc'
           ctx.font = 'bold 11px ui-monospace, SFMono-Regular, monospace'
           ctx.fillText(
-            `${c.id} (${c.anomalyScore})`,
-            Math.min(w - 135, Math.max(12, pt.x + 10)),
+            `${c.id} (${c.skeptic.heuristicScore})`,
+            Math.min(w - 145, Math.max(12, pt.x + 10)),
             Math.max(22, pt.y - 10),
           )
         }
@@ -405,6 +368,7 @@ function SkyDomeCanvas({
     animId = requestAnimationFrame(render)
     return () => cancelAnimationFrame(animId)
   }, [candidates, selectedId, hoveredId, backgroundStars, centerRa, zoom])
+
   const findNearest = (clientX: number, clientY: number): SkyCandidate | null => {
     const canvas = canvasRef.current
     if (!canvas) return null
@@ -493,15 +457,15 @@ function SkyDomeCanvas({
         }}
       >
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#fbbf24' }}>
-          <span style={{ width: 8, height: 8, borderRadius: 99, background: '#fbbf24', display: 'inline-block' }} /> High-Priority Anomaly
+          <span style={{ width: 8, height: 8, borderRadius: 99, background: '#fbbf24', display: 'inline-block' }} /> High Heuristic Priority
         </span>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#34d399' }}>
-          <span style={{ width: 8, height: 8, borderRadius: 99, background: '#34d399', display: 'inline-block' }} /> NASA JPL NEO
+          <span style={{ width: 8, height: 8, borderRadius: 99, background: '#34d399', display: 'inline-block' }} /> NASA JPL Scout
         </span>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#38bdf8' }}>
-          <span style={{ width: 8, height: 8, borderRadius: 99, background: '#38bdf8', display: 'inline-block' }} /> ZTF Transient
+          <span style={{ width: 8, height: 8, borderRadius: 99, background: '#38bdf8', display: 'inline-block' }} /> ZTF / ALeRCE
         </span>
-        <span style={{ color: 'rgba(52, 211, 153, 0.85)' }}>┄ +12h Trajectory</span>
+        <span style={{ color: 'rgba(52, 211, 153, 0.85)' }}>┄ +12h Measured Motion</span>
         <span style={{ color: 'rgba(251, 191, 36, 0.7)' }}>--- Ecliptic</span>
       </div>
 
@@ -574,30 +538,41 @@ function SkyDomeCanvas({
 }
 
 function LightCurveChart({ candidate }: { candidate: SkyCandidate }) {
-  const points = useMemo(() => {
-    const count = Math.min(14, Math.max(6, candidate.detections))
-    const base = candidate.magnitude
-    let seed = candidate.id.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 17)
-    const rand = () => {
-      seed = (seed * 9301 + 49297) % 233280
-      return seed / 233280
-    }
-    return Array.from({ length: count }, (_, i) => {
-      const flare = i === Math.floor(count * 0.65) ? -0.55 : 0
-      const jitter = (rand() - 0.5) * 0.34 + flare
-      return Number((base + jitter).toFixed(2))
-    })
-  }, [candidate])
+  const points = candidate.lightCurve
 
-  const minVal = Math.min(...points) - 0.15
-  const maxVal = Math.max(...points) + 0.15
+  if (points.length === 0) {
+    return (
+      <div style={{ background: '#040711', border: '1px solid #1e293b', borderRadius: 12, padding: 10 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: '#94a3b8', marginBottom: 4 }}>
+          <span>REAL PHOTOMETRIC LIGHT CURVE</span>
+          <span style={{ fontFamily: 'monospace', color: '#64748b' }}>0 epochs</span>
+        </div>
+        <div style={{ fontSize: 11, color: '#94a3b8', padding: '10px 0' }}>
+          {candidate.archive === 'NASA JPL Scout'
+            ? 'No multi-band photometric light curve returned by Scout summary/ephemeris API (astrometric NEOCP tracklet).'
+            : 'No ALeRCE detection magnitudes returned for this object.'}
+        </div>
+      </div>
+    )
+  }
+
+  const mags = points.map((p) => p.magpsf)
+  const mjds = points.map((p) => p.mjd)
+  const minMag = Math.min(...mags) - 0.15
+  const maxMag = Math.max(...mags) + 0.15
+  const minMjd = Math.min(...mjds)
+  const maxMjd = Math.max(...mjds)
   const w = 340
   const h = 84
 
-  const coords = points.map((val, idx) => {
-    const x = 14 + (idx / Math.max(1, points.length - 1)) * (w - 28)
-    const y = 12 + ((val - minVal) / Math.max(0.1, maxVal - minVal)) * (h - 24)
-    return { x, y }
+  const coords = points.map((pt) => {
+    const x =
+      maxMjd === minMjd
+        ? w / 2
+        : 14 + ((pt.mjd - minMjd) / (maxMjd - minMjd)) * (w - 28)
+    const y = 12 + ((pt.magpsf - minMag) / Math.max(0.1, maxMag - minMag)) * (h - 24)
+    const color = pt.band === 'g' ? '#34d399' : pt.band === 'r' ? '#f43f5e' : pt.band === 'i' ? '#fbbf24' : '#38bdf8'
+    return { x, y, color, pt }
   })
 
   const polyline = coords.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')
@@ -605,49 +580,126 @@ function LightCurveChart({ candidate }: { candidate: SkyCandidate }) {
   return (
     <div style={{ background: '#040711', border: '1px solid #1e293b', borderRadius: 12, padding: 10 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: '#94a3b8', marginBottom: 4 }}>
-        <span>PHOTOMETRIC EPOCH CURVE (BRIGHTER ↑)</span>
-        <span style={{ fontFamily: 'monospace', color: '#38bdf8' }}>{points.length} epochs</span>
+        <span>REAL ALeRCE ZTF LIGHT CURVE (BRIGHTER ↑)</span>
+        <span style={{ fontFamily: 'monospace', color: '#38bdf8' }}>
+          {points.length} real dets · MJD {minMjd.toFixed(1)}–{maxMjd.toFixed(1)}
+        </span>
       </div>
-      <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 72, display: 'block' }}>
+      <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 74, display: 'block' }}>
         <line x1="10" y1={h / 2} x2={w - 10} y2={h / 2} stroke="rgba(148,163,184,0.14)" strokeDasharray="3 3" />
-        <polyline fill="none" stroke="#38bdf8" strokeWidth="2" points={polyline} />
-        {coords.map((pt, i) => (
-          <circle
-            key={i}
-            cx={pt.x}
-            cy={pt.y}
-            r="3"
-            fill={i === Math.floor(coords.length * 0.65) ? '#fbbf24' : '#38bdf8'}
-          />
+        {coords.length > 1 && <polyline fill="none" stroke="rgba(148,163,184,0.4)" strokeWidth="1.2" points={polyline} />}
+        {coords.map((c, i) => (
+          <circle key={i} cx={c.x} cy={c.y} r="3.2" fill={c.color}>
+            <title>{`MJD ${c.pt.mjd.toFixed(3)} · ${c.pt.band}=${c.pt.magpsf.toFixed(2)} mag`}</title>
+          </circle>
         ))}
       </svg>
+      <div style={{ display: 'flex', gap: 10, fontSize: 9, fontFamily: 'monospace', color: '#94a3b8', marginTop: 2 }}>
+        <span style={{ color: '#34d399' }}>● g-band</span>
+        <span style={{ color: '#f43f5e' }}>● r-band</span>
+        <span style={{ color: '#fbbf24' }}>● i-band</span>
+      </div>
     </div>
   )
 }
+
 export default function App() {
   const [data, setData] = useState<ScanResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [mode, setMode] = useState<'all' | 'nasa' | 'ztf'>('all')
-  const [onlyUncatalogued, setOnlyUncatalogued] = useState(false)
-  const [onlyUrgentWindow, setOnlyUrgentWindow] = useState(false)
+  const [onlyNoCatalogMatch, setOnlyNoCatalogMatch] = useState(false)
   const [grantUsd, setGrantUsd] = useState<number>(1500)
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [dispatchNonce, setDispatchNonce] = useState<number>(0)
   const [copiedCoordId, setCopiedCoordId] = useState<string | null>(null)
   const [sonarEnabled, setSonarEnabled] = useState(false)
-  const [overnightSim, setOvernightSim] = useState<{ running: boolean; progress: number } | null>(null)
+  const [observer, setObserver] = useState<ObserverLocation>(DEFAULT_OBSERVATORY)
+  const [geoStatus, setGeoStatus] = useState<string>('Using fallback observatory until browser GPS or manual entry')
+  const [tokenStats, setTokenStats] = useState<MeasuredTokenStats>({
+    llmCalls: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    measuredCostUsd: 0,
+    objectsExplained: 0,
+    avgCostPer1kObjectsUsd: null,
+  })
+  const explainedObjectIdsRef = useRef<Set<string>>(new Set())
   const audioCtxRef = useRef<AudioContext | null>(null)
   const swarmAsideRef = useRef<HTMLElement | null>(null)
 
+  const requestBrowserLocation = () => {
+    if (!('geolocation' in navigator)) {
+      setGeoStatus('Browser geolocation unavailable; using manual/fallback coordinates')
+      return
+    }
+    setGeoStatus('Requesting browser geolocation...')
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setObserver({
+          label: 'Browser Location',
+          latitude: Number(pos.coords.latitude.toFixed(4)),
+          longitude: Number(pos.coords.longitude.toFixed(4)),
+          elevationM: pos.coords.altitude ? Math.round(pos.coords.altitude) : 0,
+          source: 'browser_geolocation',
+        })
+        setGeoStatus('Browser geolocation active')
+      },
+      () => {
+        setGeoStatus('Geolocation denied/unavailable; using manual/fallback coordinates')
+      },
+      { timeout: 6000 },
+    )
+  }
+
+  useEffect(() => {
+    requestBrowserLocation()
+  }, [])
+
   const handleSelectCandidate = (item: SkyCandidate, scrollToSwarm = false) => {
     setSelectedId(item.id)
-    setDispatchNonce((n) => n + 1)
-    if (sonarEnabled) {
-      playCosmicPing(audioCtxRef, item.anomalyScore, false)
-    }
+    if (sonarEnabled) playCosmicPing(audioCtxRef, item.skeptic.heuristicScore, false)
     if (scrollToSwarm && swarmAsideRef.current) {
       swarmAsideRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
     }
+  }
+
+  const handleCandidateUpdated = (updated: SkyCandidate) => {
+    setData((prev) => {
+      if (!prev) return prev
+      const candidates = prev.candidates.map((c) => (c.id === updated.id ? updated : c))
+      return {
+        ...prev,
+        batchStats: {
+          ...prev.batchStats,
+          highPriorityHeuristic: candidates.filter((c) => c.skeptic.priority === 'HIGH').length,
+          noCrossMatchCount: candidates.filter(
+            (c) => c.crossMatch.simbad.status === 'no_match' && c.crossMatch.gaia.status === 'no_match',
+          ).length,
+          crossMatchIncompleteCount: candidates.filter(
+            (c) => c.crossMatch.simbad.status === 'not_run' || c.crossMatch.gaia.status === 'not_run',
+          ).length,
+        },
+        candidates,
+      }
+    })
+  }
+
+  const handleUsageLogged = (resp: ExplainResponse) => {
+    if (resp.llmStatus !== 'completed') return
+    explainedObjectIdsRef.current.add(resp.candidateId)
+    setTokenStats((prev) => {
+      const nextCost = prev.measuredCostUsd + resp.usage.measuredCostUsd
+      const objCount = explainedObjectIdsRef.current.size
+      return {
+        llmCalls: prev.llmCalls + 1,
+        promptTokens: prev.promptTokens + resp.usage.promptTokens,
+        completionTokens: prev.completionTokens + resp.usage.completionTokens,
+        totalTokens: prev.totalTokens + resp.usage.totalTokens,
+        measuredCostUsd: nextCost,
+        objectsExplained: objCount,
+        avgCostPer1kObjectsUsd: objCount > 0 ? Number(((nextCost / objCount) * 1000).toFixed(4)) : null,
+      }
+    })
   }
 
   const copyCoordinates = async (item: SkyCandidate) => {
@@ -656,7 +708,7 @@ export default function App() {
       setCopiedCoordId(item.id)
       window.setTimeout(() => setCopiedCoordId(null), 2000)
     } catch {
-      // Ignore if clipboard blocked
+      // Ignore
     }
   }
 
@@ -669,10 +721,7 @@ export default function App() {
         setData(json)
         if (json.candidates.length > 0) {
           setSelectedId(json.candidates[0].id)
-          setDispatchNonce((n) => n + 1)
-          if (sonarEnabled) {
-            playCosmicPing(audioCtxRef, json.candidates[0].anomalyScore, true)
-          }
+          if (sonarEnabled) playCosmicPing(audioCtxRef, json.candidates[0].skeptic.heuristicScore, true)
         }
       }
     } finally {
@@ -682,50 +731,36 @@ export default function App() {
 
   useEffect(() => {
     void runScan('all')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const candidates = (data?.candidates ?? []).filter((c) => {
-    if (onlyUncatalogued && !c.isUncatalogued) return false
-    if (onlyUrgentWindow && computeOrbitProjection(c).windowHours >= 12) return false
+    if (onlyNoCatalogMatch) {
+      return c.crossMatch.simbad.status === 'no_match' && c.crossMatch.gaia.status === 'no_match'
+    }
     return true
   })
   const selected = candidates.find((c) => c.id === selectedId) ?? candidates[0] ?? null
 
-  const startOvernightSimulation = () => {
-    setOvernightSim({ running: true, progress: 8 })
-    if (sonarEnabled) playCosmicPing(audioCtxRef, 88, true)
-    let pct = 8
-    const timer = window.setInterval(() => {
-      pct += 12
-      if (pct >= 100) {
-        window.clearInterval(timer)
-        setOvernightSim({ running: false, progress: 100 })
-      } else {
-        setOvernightSim({ running: true, progress: pct })
-      }
-    }, 240)
-  }
-
-  const exportDossier = (item: SkyCandidate) => {
-    const proj = computeOrbitProjection(item)
+  const exportDossier = (item: SkyCandidate, vis: VisibilityReport, explain: ExplainResponse | null) => {
     const payload = {
-      generatedBy: 'SkySieve AI Autonomous Multi-Agent Observatory',
+      generatedBy: 'SkySieve AI Verification Observatory',
       exportedAtUtc: new Date().toISOString(),
       candidate: item,
-      orbitProjection12h: proj,
+      visibilityReport: vis,
+      llmExplanation: explain,
     }
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `skysieve-${item.id.toLowerCase()}-dossier.json`
+    a.download = `skysieve-${item.id.toLowerCase()}-evidence.json`
     a.click()
     URL.revokeObjectURL(url)
   }
 
-  const costPer1k = data?.batchStats.costPerThousandObjectsUsd ?? 0.14
-  const projectedObjects = Math.round((grantUsd / costPer1k) * 1000)
-  const projectedAnomalies = Math.round(projectedObjects * 0.018)
+  const projectedAssumedCostPer1k = tokenStats.avgCostPer1kObjectsUsd ?? 0.14
+  const projectedObjects = Math.round((grantUsd / Math.max(0.001, projectedAssumedCostPer1k)) * 1000)
   const activeTier = GRANT_TIERS.find((t) => t.usd === grantUsd) ?? GRANT_TIERS[1]
 
   return (
@@ -784,11 +819,11 @@ export default function App() {
                     border: '1px solid rgba(16,185,129,0.35)',
                   }}
                 >
-                  ● 5-AGENT AUTONOMOUS STREAM
+                  ● VERIFIABLE 5-STAGE PIPELINE
                 </span>
               </div>
               <p style={{ margin: '2px 0 0', fontSize: 12, color: '#94a3b8' }}>
-                Time-critical anomaly &amp; NEO discovery across ZTF / ALeRCE &amp; NASA JPL Scout before observation windows close
+                Live ZTF / ALeRCE &amp; NASA JPL Scout triage with SIMBAD/Gaia TAP cross-match, local visibility, and verifiable evidence links
               </p>
             </div>
           </div>
@@ -799,7 +834,7 @@ export default function App() {
               onClick={() => {
                 const next = !sonarEnabled
                 setSonarEnabled(next)
-                if (next) playCosmicPing(audioCtxRef, selected?.anomalyScore ?? 75, true)
+                if (next) playCosmicPing(audioCtxRef, selected?.skeptic.heuristicScore ?? 75, true)
               }}
               style={{
                 display: 'inline-flex',
@@ -838,7 +873,7 @@ export default function App() {
                   border: mode === m ? '1px solid #38bdf8' : '1px solid #334155',
                 }}
               >
-                {m === 'all' ? 'All Sky Streams' : m === 'nasa' ? 'NASA JPL NEO' : 'ZTF / ALeRCE'}
+                {m === 'all' ? 'All Sky Streams' : m === 'nasa' ? 'NASA JPL Scout' : 'ZTF / ALeRCE'}
               </button>
             ))}
 
@@ -861,7 +896,7 @@ export default function App() {
               }}
             >
               <RefreshCw size={13} />
-              <span>{loading ? 'Scanning...' : 'Run Sweep'}</span>
+              <span>{loading ? 'Querying...' : 'Run Sweep'}</span>
             </button>
           </div>
         </div>
@@ -872,10 +907,10 @@ export default function App() {
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 700, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#7dd3fc' }}>
               <Compass size={15} />
-              <span>Aitoff All-Sky Projection &amp; +12h Motion Vectors · Click Any Object to Dispatch Swarm</span>
+              <span>Aitoff All-Sky Projection &amp; +12h Measured Motion Vectors · {geoStatus}</span>
             </div>
             <span style={{ fontSize: 11, fontFamily: 'monospace', color: '#94a3b8' }}>
-              {data?.scannedAt ? `LAST SWEEP: ${data.scannedAt.replace('T', ' ').slice(0, 19)} UTC` : 'INITIALIZING TELEMETRY...'}
+              {data?.scannedAt ? `LAST SWEEP: ${data.scannedAt.replace('T', ' ').slice(0, 19)} UTC` : 'INITIALIZING...'}
             </span>
           </div>
           <SkyDomeCanvas
@@ -884,7 +919,6 @@ export default function App() {
             onSelect={(id) => {
               const found = candidates.find((c) => c.id === id)
               if (found) handleSelectCandidate(found, true)
-              else setSelectedId(id)
             }}
           />
         </section>
@@ -892,29 +926,42 @@ export default function App() {
         <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 12 }}>
           <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <Database size={14} color="#38bdf8" /> <span>Epochs &amp; Tracklets Scanned</span>
+              <Database size={14} color="#38bdf8" /> <span>Candidates Scanned</span>
             </div>
             <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#fff' }}>{data?.batchStats.objectsScanned ?? '—'}</div>
           </div>
+
           <div style={{ borderRadius: 16, border: '1px solid rgba(251, 191, 36, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <AlertTriangle size={14} color="#fbbf24" /> <span>High-Priority Anomalies</span>
+              <AlertTriangle size={14} color="#fbbf24" /> <span>High Heuristic Priority (&ge;75)</span>
             </div>
-            <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#fbbf24' }}>{data?.batchStats.highPriorityAnomalies ?? '—'}</div>
+            <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#fbbf24' }}>{data?.batchStats.highPriorityHeuristic ?? '—'}</div>
           </div>
+
           <div style={{ borderRadius: 16, border: '1px solid rgba(52, 211, 153, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <Orbit size={14} color="#34d399" /> <span>Uncatalogued Candidates</span>
+              <Orbit size={14} color="#34d399" /> <span>0 SIMBAD &amp; Gaia Matches (3″)</span>
             </div>
-            <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#34d399' }}>{data?.batchStats.uncataloguedCandidates ?? '—'}</div>
+            <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#34d399' }}>
+              {data?.batchStats.noCrossMatchCount ?? '—'}
+              {data && data.batchStats.crossMatchIncompleteCount > 0 && (
+                <span style={{ fontSize: 11, fontWeight: 600, color: '#fbbf24', marginLeft: 8 }}>
+                  ({data.batchStats.crossMatchIncompleteCount} not run)
+                </span>
+              )}
+            </div>
           </div>
+
           <div style={{ borderRadius: 16, border: '1px solid rgba(192, 132, 252, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <Cpu size={14} color="#c084fc" /> <span>5-Agent Triage Cost / 1k Objects</span>
+              <Cpu size={14} color="#c084fc" /> <span>Measured LLM Cost / 1k Objects</span>
             </div>
-            <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#c084fc' }}>${costPer1k.toFixed(2)}</div>
+            <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#c084fc' }}>
+              {tokenStats.avgCostPer1kObjectsUsd !== null ? `$${tokenStats.avgCostPer1kObjectsUsd.toFixed(3)}` : 'No LLM calls'}
+            </div>
           </div>
         </section>
+
         <section
           style={{
             borderRadius: 18,
@@ -925,11 +972,15 @@ export default function App() {
         >
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
             <div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 800, letterSpacing: '0.07em', textTransform: 'uppercase', color: '#38bdf8' }}>
-                <Sparkles size={14} /> <span>Compute &amp; Token Scaling Law · f(dollars) → Archival Discoveries</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, fontWeight: 800, letterSpacing: '0.07em', textTransform: 'uppercase', color: '#38bdf8' }}>
+                <Sparkles size={14} />
+                <span>Compute &amp; Token Scaling</span>
+                <span style={{ padding: '2px 7px', borderRadius: 999, background: 'rgba(245, 158, 11, 0.2)', color: '#fcd34d', border: '1px solid rgba(245, 158, 11, 0.45)' }}>
+                  PROJECTION (NOT MEASURED)
+                </span>
               </div>
               <p style={{ margin: '4px 0 0', fontSize: 13, color: '#cbd5e1' }}>
-                Scaling Path ({activeTier.plan}): every $1 in frontier model tokens &amp; batch workers triages ~7,140 sky epochs.
+                Deterministic code runs Scout, ALeRCE, Cross-Match, Orbit Linker &amp; Skeptic rules at $0 LLM cost. LLM tokens are spent only on Skeptic explanation &amp; Reporter dossier.
               </p>
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
@@ -952,63 +1003,33 @@ export default function App() {
                   ${tier.usd.toLocaleString()}
                 </button>
               ))}
-              <button
-                type="button"
-                onClick={startOvernightSimulation}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  padding: '7px 13px',
-                  borderRadius: 10,
-                  fontSize: 12,
-                  fontWeight: 800,
-                  cursor: 'pointer',
-                  background: 'rgba(16, 185, 129, 0.18)',
-                  color: '#34d399',
-                  border: '1px solid rgba(16, 185, 129, 0.45)',
-                }}
-              >
-                <Play size={13} />
-                <span>Simulate 24h Overnight Run</span>
-              </button>
             </div>
           </div>
 
-          {overnightSim && (
-            <div style={{ marginTop: 12, borderRadius: 12, background: '#040711', border: '1px solid rgba(16, 185, 129, 0.35)', padding: 12 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, fontFamily: 'monospace', color: '#34d399', marginBottom: 6 }}>
-                <span>
-                  {overnightSim.running
-                    ? `AUTONOMOUS OVERNIGHT SWARM RUNNING... ${overnightSim.progress}%`
-                    : '24H AUTONOMOUS OVERNIGHT RUN COMPLETE · 100%'}
-                </span>
-                <span>COST: $3.85 (27.5M TOKENS)</span>
-              </div>
-              <div style={{ height: 6, borderRadius: 99, background: '#1e293b', overflow: 'hidden', marginBottom: 8 }}>
-                <div style={{ width: `${overnightSim.progress}%`, height: '100%', background: 'linear-gradient(90deg, #38bdf8, #34d399)', transition: 'width 0.2s ease' }} />
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 8, fontSize: 11, color: '#cbd5e1' }}>
-                <div>• Ingested Alerts: <strong style={{ color: '#fff' }}>{Math.round(27500 * (overnightSim.progress / 100)).toLocaleString()}</strong></div>
-                <div>• Red-Team Filtered: <strong style={{ color: '#f472b6' }}>{Math.round(412 * (overnightSim.progress / 100))} artifacts</strong></div>
-                <div>• High-Confidence Survivors: <strong style={{ color: '#fbbf24' }}>{Math.max(1, Math.round(14 * (overnightSim.progress / 100)))} MPC-ready</strong></div>
-                <div>• Avg Alert → Dossier: <strong style={{ color: '#38bdf8' }}>11.4 sec</strong></div>
-              </div>
-            </div>
-          )}
-
           <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid rgba(148,163,184,0.16)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
             <div>
-              <div style={{ fontSize: 11, color: '#94a3b8' }}>Total Sky Light-Curves / Tracklets Scanned</div>
-              <div style={{ marginTop: 2, fontSize: 19, fontWeight: 800, color: '#fff' }}>{projectedObjects.toLocaleString()} objects</div>
+              <div style={{ fontSize: 11, color: '#94a3b8' }}>Session Measured LLM Tokens (Real API Usage)</div>
+              <div style={{ marginTop: 2, fontSize: 18, fontWeight: 800, color: '#34d399' }}>
+                {tokenStats.totalTokens.toLocaleString()} tokens · ${tokenStats.measuredCostUsd.toFixed(6)}
+              </div>
+              <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
+                {tokenStats.objectsExplained} object(s) explained ({tokenStats.promptTokens} in / {tokenStats.completionTokens} out)
+              </div>
             </div>
             <div>
-              <div style={{ fontSize: 11, color: '#94a3b8' }}>Estimated High-Confidence Anomalies Isolated</div>
-              <div style={{ marginTop: 2, fontSize: 19, fontWeight: 800, color: '#34d399' }}>~{projectedAnomalies.toLocaleString()} candidates</div>
+              <div style={{ fontSize: 11, color: '#94a3b8' }}>Projected Throughput ({activeTier.plan} — Not Measured)</div>
+              <div style={{ marginTop: 2, fontSize: 18, fontWeight: 800, color: '#fff' }}>
+                ~{projectedObjects.toLocaleString()} objects
+              </div>
+              <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
+                Basis: ${projectedAssumedCostPer1k.toFixed(3)}/1k objects ({tokenStats.avgCostPer1kObjectsUsd !== null ? 'from session avg' : 'assumed baseline'})
+              </div>
             </div>
             <div>
-              <div style={{ fontSize: 11, color: '#94a3b8' }}>Connected Public Telemetry Pipelines</div>
-              <div style={{ marginTop: 3, fontSize: 13, fontWeight: 600, color: '#e2e8f0' }}>ZTF / ALeRCE (Caltech) + NASA JPL CNEOS Scout</div>
+              <div style={{ fontSize: 11, color: '#94a3b8' }}>Live Queries Executed per Sweep</div>
+              <div style={{ marginTop: 3, fontSize: 12, fontWeight: 600, color: '#e2e8f0' }}>
+                JPL Scout + ALeRCE + SIMBAD TAP + Gaia DR3 TAP
+              </div>
             </div>
           </div>
         </section>
@@ -1019,59 +1040,38 @@ export default function App() {
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#cbd5e1' }}>
                 <Radar size={15} color="#38bdf8" /> <span>Triaged Detections ({candidates.length})</span>
               </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                <button
-                  type="button"
-                  onClick={() => setOnlyUrgentWindow((v) => !v)}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 4,
-                    padding: '5px 9px',
-                    borderRadius: 8,
-                    fontSize: 11,
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                    background: onlyUrgentWindow ? 'rgba(244, 63, 94, 0.25)' : '#1e293b',
-                    color: onlyUrgentWindow ? '#fda4af' : '#94a3b8',
-                    border: onlyUrgentWindow ? '1px solid rgba(244, 63, 94, 0.55)' : '1px solid rgba(148, 163, 184, 0.25)',
-                  }}
-                >
-                  <Clock size={12} /> <span>Window &lt; 12h</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setOnlyUncatalogued((v) => !v)}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 5,
-                    padding: '5px 10px',
-                    borderRadius: 8,
-                    fontSize: 11,
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                    background: onlyUncatalogued ? 'rgba(16, 185, 129, 0.2)' : '#1e293b',
-                    color: onlyUncatalogued ? '#34d399' : '#94a3b8',
-                    border: '1px solid rgba(148, 163, 184, 0.25)',
-                  }}
-                >
-                  <Filter size={12} /> <span>Uncatalogued Only</span>
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => setOnlyNoCatalogMatch((v) => !v)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '5px 10px',
+                  borderRadius: 8,
+                  fontSize: 11,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  background: onlyNoCatalogMatch ? 'rgba(16, 185, 129, 0.2)' : '#1e293b',
+                  color: onlyNoCatalogMatch ? '#34d399' : '#94a3b8',
+                  border: '1px solid rgba(148, 163, 184, 0.25)',
+                }}
+              >
+                <Filter size={12} /> <span>0 SIMBAD/Gaia Matches Only</span>
+              </button>
             </div>
+
             {loading ? (
               <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15,23,42,0.5)', padding: 48, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
-                <Loader2 size={18} style={{ display: 'inline', marginRight: 8 }} /> Querying live ZTF &amp; NASA NEO archives...
+                <Loader2 size={18} style={{ display: 'inline', marginRight: 8 }} /> Querying Scout, ALeRCE, SIMBAD TAP &amp; Gaia DR3 TAP...
               </div>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 780, overflowY: 'auto', paddingRight: 4 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 820, overflowY: 'auto', paddingRight: 4 }}>
                 {candidates.map((item) => {
                   const active = selected?.id === item.id
-                  const proj = computeOrbitProjection(item)
-                  const isCritical = proj.windowHours < 12
-                  const windowPct = Math.max(10, Math.min(100, Math.round((proj.windowHours / 48) * 100)))
                   const isCopied = copiedCoordId === item.id
+                  const simStatus = item.crossMatch.simbad.status
+                  const gaiaStatus = item.crossMatch.gaia.status
                   return (
                     <div
                       key={item.id}
@@ -1101,24 +1101,11 @@ export default function App() {
                               fontWeight: 800,
                               padding: '2px 7px',
                               borderRadius: 6,
-                              background: item.metrics.priority === 'HIGH' ? 'rgba(245, 158, 11, 0.2)' : 'rgba(56, 189, 248, 0.16)',
-                              color: item.metrics.priority === 'HIGH' ? '#fbbf24' : '#38bdf8',
+                              background: item.skeptic.priority === 'HIGH' ? 'rgba(245, 158, 11, 0.2)' : 'rgba(56, 189, 248, 0.16)',
+                              color: item.skeptic.priority === 'HIGH' ? '#fbbf24' : '#38bdf8',
                             }}
                           >
-                            Score {item.anomalyScore}/100
-                          </span>
-                          <span
-                            style={{
-                              fontSize: 10,
-                              fontWeight: 800,
-                              padding: '2px 6px',
-                              borderRadius: 6,
-                              background: isCritical ? 'rgba(244, 63, 94, 0.22)' : 'rgba(244, 114, 182, 0.14)',
-                              color: isCritical ? '#fda4af' : '#f9a8d4',
-                              border: isCritical ? '1px solid rgba(244, 63, 94, 0.4)' : 'none',
-                            }}
-                          >
-                            {isCritical ? 'URGENT · ' : ''}~{proj.windowHours}h window
+                            Heuristic {item.skeptic.heuristicScore}/100
                           </span>
                         </div>
                         <span style={{ fontFamily: 'monospace', fontSize: 11, color: '#94a3b8' }}>
@@ -1126,42 +1113,28 @@ export default function App() {
                         </span>
                       </div>
 
-                      <div style={{ marginTop: 7, height: 3, borderRadius: 99, background: 'rgba(30, 41, 59, 0.9)', overflow: 'hidden' }}>
-                        <div style={{ width: `${windowPct}%`, height: '100%', background: isCritical ? '#f43f5e' : '#38bdf8' }} />
+                      <div style={{ marginTop: 8, fontSize: 12, color: '#cbd5e1', lineHeight: 1.45 }}>
+                        {item.archive === 'NASA JPL Scout' ? (
+                          <span>
+                            NEOCP unconfirmed tracklet · {item.detections} obs · H={item.absoluteMagnitudeH ?? 'n/a'} · V={item.apparentMagnitude ?? 'n/a'} · NEO score{' '}
+                            {item.scoutMetrics?.neoScore ?? 'n/a'}% · {item.motion.posRateArcsecMin ?? 'n/a'}″/min
+                          </span>
+                        ) : (
+                          <span>
+                            ZTF {item.ztfMetrics?.rfClass ?? 'alert'} (RF {item.ztfMetrics?.rfProb !== null && item.ztfMetrics?.rfProb !== undefined ? `${Math.round(item.ztfMetrics.rfProb * 100)}%` : 'n/a'}) ·{' '}
+                            {item.detections} dets · {item.apparentMagnitudeBand ?? 'mag'}={item.apparentMagnitude ?? 'n/a'} · median DRB{' '}
+                            {item.ztfMetrics?.medianDrb?.toFixed(2) ?? 'n/a'}
+                          </span>
+                        )}
                       </div>
 
-                      <p style={{ margin: '8px 0 0', fontSize: 12, lineHeight: 1.5, color: '#cbd5e1' }}>
-                        {item.agentSummary}
-                      </p>
-
                       <div style={{ marginTop: 6, fontSize: 10, fontFamily: 'monospace', color: '#7dd3fc' }}>
-                        Cross-matched: {item.archive === 'NASA JPL Scout' ? 'JPL Scout + Gaia DR3 + Pan-STARRS + MPC' : 'ZTF/ALeRCE + Gaia DR3 + Pan-STARRS + SIMBAD'}
+                        SIMBAD (3″): {simStatus === 'not_run' ? 'not run' : simStatus === 'match' ? `${item.crossMatch.simbad.matchCount} match` : '0'} · Gaia DR3 (3″):{' '}
+                        {gaiaStatus === 'not_run' ? 'not run' : gaiaStatus === 'match' ? `${item.crossMatch.gaia.matchCount} match` : '0'} · Rules:{' '}
+                        {item.skeptic.passedCount}P/{item.skeptic.flaggedCount}F/{item.skeptic.notRunCount}NR
                       </div>
 
                       <div style={{ marginTop: 10, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            handleSelectCandidate(item, true)
-                          }}
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 4,
-                            padding: '5px 9px',
-                            borderRadius: 7,
-                            fontSize: 10,
-                            fontWeight: 800,
-                            cursor: 'pointer',
-                            background: 'rgba(16, 185, 129, 0.16)',
-                            color: '#6ee7b7',
-                            border: '1px solid rgba(16, 185, 129, 0.38)',
-                          }}
-                        >
-                          <Play size={11} />
-                          <span>Dispatch Swarm</span>
-                        </button>
                         <button
                           type="button"
                           onClick={(e) => {
@@ -1196,11 +1169,44 @@ export default function App() {
           <aside ref={swarmAsideRef}>
             <CandidateEvidenceAside
               selected={selected}
-              dispatchNonce={dispatchNonce}
+              observer={observer}
+              onObserverChange={setObserver}
+              onRequestBrowserLocation={requestBrowserLocation}
+              onCandidateUpdated={handleCandidateUpdated}
+              onUsageLogged={handleUsageLogged}
               onExportJson={exportDossier}
               lightCurveSlot={selected ? <LightCurveChart candidate={selected} /> : null}
             />
           </aside>
+        </section>
+
+        <section
+          style={{
+            borderRadius: 16,
+            border: '1px solid #1e293b',
+            background: 'rgba(15, 23, 42, 0.65)',
+            padding: 18,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#cbd5e1', marginBottom: 8 }}>
+            <Info size={15} color="#38bdf8" />
+            <span>Status and Limitations</span>
+          </div>
+          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12, lineHeight: 1.65, color: '#94a3b8' }}>
+            <li>
+              <strong style={{ color: '#e2e8f0' }}>Upstream Dependency:</strong> SkySieve AI prioritizes candidates already published by{' '}
+              <strong>NASA JPL CNEOS Scout</strong> (unconfirmed NEOCP objects) and <strong>ZTF / ALeRCE</strong>; it does not ingest raw telescope pixels or discover objects independently.
+            </li>
+            <li>
+              <strong style={{ color: '#e2e8f0' }}>No Discovery Confirmation or MPC Submission:</strong> This tool cannot confirm discoveries, prove physical reality, or submit astrometry to the Minor Planet Center (MPC). MPC-80 exports are drafts for inspection only.
+            </li>
+            <li>
+              <strong style={{ color: '#e2e8f0' }}>Catalog &amp; Check Coverage:</strong> Automated cross-matching queries <strong>SIMBAD</strong> and <strong>Gaia DR3</strong> (3″ cone via TAP) only. Pan-STARRS DR2, MPC known-object checks, and LEO/artificial-satellite orbital propagation are not run.
+            </li>
+            <li>
+              <strong style={{ color: '#e2e8f0' }}>Heuristic Priority Score:</strong> The 0–100 priority score is a transparent ranking heuristic (formula shown per object), not a calibrated statistical probability.
+            </li>
+          </ul>
         </section>
       </main>
     </div>
