@@ -15,14 +15,17 @@ const crossMatchCache = new Map<string, CacheEntry>()
 
 const SIMBAD_MIRRORS = [
   {
+    name: 'Harvard CfA',
     tap: 'https://simbad.cfa.harvard.edu/simbad/sim-tap/sync',
     web: 'https://simbad.cfa.harvard.edu/simbad/sim-coo',
   },
   {
+    name: 'IDIA South Africa',
     tap: 'https://simbad.idia.ac.za/simbad/sim-tap/sync',
     web: 'https://simbad.idia.ac.za/simbad/sim-coo',
   },
   {
+    name: 'CDS Strasbourg',
     tap: 'https://simbad.cds.unistra.fr/simbad/sim-tap/sync',
     web: 'https://simbad.cds.unistra.fr/simbad/sim-coo',
   },
@@ -54,10 +57,10 @@ export function buildSimbadUrls(ra: number, dec: number, mirrorIdx = 0) {
   const decStr = dec.toFixed(6)
   const radStr = RADIUS_DEG.toFixed(9)
   const adql = `SELECT TOP 5 main_id, ra, dec, otype FROM basic WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', ${raStr}, ${decStr}, ${radStr})) = 1`
-  const queryUrl = `${m.tap}?REQUEST=doQuery&LANG=ADQL&FORMAT=json&QUERY=${encodeURIComponent(adql)}`
+  const queryUrl = `${m.tap}?request=doQuery&lang=adql&format=json&query=${encodeURIComponent(adql)}`
   const coordSign = dec >= 0 ? '%2B' : ''
   const browserUrl = `${m.web}?Coord=${raStr}+${coordSign}${decStr}&Radius=${RADIUS_ARCSEC}&Radius.unit=arcsec`
-  return { queryUrl, browserUrl }
+  return { adql, tapUrl: m.tap, mirrorName: m.name, queryUrl, browserUrl }
 }
 
 export function buildGaiaUrls(ra: number, dec: number, mirrorIdx = 0) {
@@ -87,7 +90,7 @@ function parseTapRows(payload: TapJsonPayload): Array<Record<string, unknown>> {
   })
 }
 
-async function fetchWithTimeout(url: string, timeoutMs: number): Promise<Response> {
+async function fetchTapGet(url: string, timeoutMs: number): Promise<Response> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
@@ -95,8 +98,31 @@ async function fetchWithTimeout(url: string, timeoutMs: number): Promise<Respons
       signal: controller.signal,
       headers: {
         'User-Agent': 'SkySieve-AI/0.2',
-        Accept: 'application/json',
       },
+    })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function fetchTapPost(tapUrl: string, adql: string, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const body = new URLSearchParams({
+      request: 'doQuery',
+      lang: 'adql',
+      format: 'json',
+      query: adql,
+    }).toString()
+    return await fetch(tapUrl, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': 'SkySieve-AI/0.2',
+      },
+      body,
     })
   } finally {
     clearTimeout(timer)
@@ -107,21 +133,25 @@ async function querySimbad(ra: number, dec: number, timeoutMs: number): Promise<
   const nowUtc = new Date().toISOString()
   let lastReason = 'network_error'
   let lastSummary = 'All SIMBAD mirrors failed'
-  let lastUrls = buildSimbadUrls(ra, dec, 0)
+  const firstUrls = buildSimbadUrls(ra, dec, 0)
+  let lastUrls = { queryUrl: firstUrls.queryUrl, browserUrl: firstUrls.browserUrl }
 
   for (let i = 0; i < SIMBAD_MIRRORS.length; i++) {
-    const { queryUrl, browserUrl } = buildSimbadUrls(ra, dec, i)
-    lastUrls = { queryUrl, browserUrl }
+    const info = buildSimbadUrls(ra, dec, i)
+    lastUrls = { queryUrl: info.queryUrl, browserUrl: info.browserUrl }
     try {
-      const res = await fetchWithTimeout(queryUrl, timeoutMs)
+      let res = await fetchTapPost(info.tapUrl, info.adql, timeoutMs)
+      if (res.status === 404 || res.status === 405) {
+        res = await fetchTapGet(info.queryUrl, timeoutMs)
+      }
       if (res.status === 429 || res.status === 503) {
         lastReason = `rate_limited_http_${res.status}`
-        lastSummary = `HTTP ${res.status} from mirror ${i + 1}`
+        lastSummary = `HTTP ${res.status} (${info.mirrorName})`
         continue
       }
       if (!res.ok) {
         lastReason = `http_${res.status}`
-        lastSummary = `HTTP ${res.status} from mirror ${i + 1}`
+        lastSummary = `HTTP ${res.status} (${info.mirrorName})`
         continue
       }
       const json = (await res.json()) as TapJsonPayload
@@ -144,20 +174,20 @@ async function querySimbad(ra: number, dec: number, timeoutMs: number): Promise<
         catalog: 'SIMBAD',
         status: matches.length > 0 ? 'match' : 'no_match',
         radiusArcsec: RADIUS_ARCSEC,
-        queryUrl,
-        browserUrl,
+        queryUrl: info.queryUrl,
+        browserUrl: info.browserUrl,
         queriedAtUtc: nowUtc,
         matchCount: matches.length,
         matches,
         rawSummary:
           matches.length > 0
             ? matches.map((m) => `${m.mainId} [${m.otype}] (${m.sepArcsec}")`).join('; ')
-            : '0 rows returned within 3.0"',
+            : `0 rows within 3.0" (${info.mirrorName})`,
       }
     } catch (err) {
       const isAbort = err instanceof Error && err.name === 'AbortError'
       lastReason = isAbort ? 'timeout' : 'network_error'
-      lastSummary = isAbort ? 'Request timed out' : 'Network/parse error'
+      lastSummary = isAbort ? `Timed out (${info.mirrorName})` : `Network error (${info.mirrorName})`
     }
   }
 
@@ -185,7 +215,7 @@ async function queryGaia(ra: number, dec: number, timeoutMs: number): Promise<Ca
     const { queryUrl, browserUrl } = buildGaiaUrls(ra, dec, i)
     lastUrls = { queryUrl, browserUrl }
     try {
-      const res = await fetchWithTimeout(queryUrl, timeoutMs)
+      const res = await fetchTapGet(queryUrl, timeoutMs)
       if (res.status === 429 || res.status === 503) {
         lastReason = `rate_limited_http_${res.status}`
         lastSummary = `HTTP ${res.status} from Gaia mirror ${i + 1}`
