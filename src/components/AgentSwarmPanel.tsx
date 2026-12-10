@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Bot,
   Check,
@@ -18,7 +18,8 @@ import {
   Sparkles,
   Sun,
 } from 'lucide-react'
-import type { ExplainResponse, SkyCandidate } from '../../api/_lib/types'
+import { evaluateSkepticRules } from '../../api/_lib/skeptic'
+import type { ExplainResponse, SimbadMatch, SkyCandidate } from '../../api/_lib/types'
 import {
   computeVisibilityReport,
   type ObserverLocation,
@@ -61,6 +62,69 @@ export function formatMpc80Line(c: SkyCandidate): string {
   return `     ${desig}  C${year} ${month} ${dayFrac} ${raStr} ${decStr}         ${magStr} ${band}      ${obsCode}`
 }
 
+function haversineArcsec(ra1Deg: number, dec1Deg: number, ra2Deg: number, dec2Deg: number): number {
+  const toRad = Math.PI / 180
+  const ra1 = ra1Deg * toRad
+  const dec1 = dec1Deg * toRad
+  const ra2 = ra2Deg * toRad
+  const dec2 = dec2Deg * toRad
+  const dRa = ra2 - ra1
+  const dDec = dec2 - dec1
+  const a =
+    Math.sin(dDec / 2) ** 2 +
+    Math.cos(dec1) * Math.cos(dec2) * Math.sin(dRa / 2) ** 2
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)))
+  return Number(((c * 180) / Math.PI * 3600).toFixed(3))
+}
+
+async function tryBrowserSimbadTap(c: SkyCandidate): Promise<SkyCandidate['crossMatch']['simbad'] | null> {
+  try {
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => controller.abort(), 5500)
+    const res = await fetch(c.crossMatch.simbad.queryUrl, { signal: controller.signal })
+    window.clearTimeout(timer)
+    if (!res.ok) return null
+    const payload = (await res.json()) as {
+      metadata?: Array<{ name?: string }>
+      data?: Array<Array<unknown>>
+    }
+    const cols = Array.isArray(payload.metadata) ? payload.metadata.map((m) => String(m?.name ?? '')) : []
+    const rows = Array.isArray(payload.data) ? payload.data : []
+    const matches: SimbadMatch[] = rows
+      .map((row) => {
+        const rec: Record<string, unknown> = {}
+        cols.forEach((col, i) => {
+          rec[col] = row[i]
+        })
+        const mRa = Number(rec.ra)
+        const mDec = Number(rec.dec)
+        return {
+          mainId: String(rec.main_id ?? 'Unknown'),
+          otype: String(rec.otype ?? 'Unknown'),
+          ra: Number.isFinite(mRa) ? mRa : c.ra,
+          dec: Number.isFinite(mDec) ? mDec : c.dec,
+          sepArcsec: Number.isFinite(mRa) && Number.isFinite(mDec) ? haversineArcsec(c.ra, c.dec, mRa, mDec) : 0,
+        }
+      })
+      .sort((a, b) => a.sepArcsec - b.sepArcsec)
+
+    return {
+      ...c.crossMatch.simbad,
+      status: matches.length > 0 ? 'match' : 'no_match',
+      reason: undefined,
+      queriedAtUtc: new Date().toISOString(),
+      matchCount: matches.length,
+      matches,
+      rawSummary:
+        matches.length > 0
+          ? matches.map((m) => `${m.mainId} [${m.otype}] (${m.sepArcsec}")`).join('; ')
+          : '0 rows within 3.0" (IDIA TAP via browser)',
+    }
+  } catch {
+    return null
+  }
+}
+
 const OBSERVATORY_PRESETS: Array<{ label: string; lat: number; lon: number; elev: number }> = [
   { label: 'Cerro Paranal (CL)', lat: -24.6275, lon: -70.4044, elev: 2635 },
   { label: 'São Paulo (BR)', lat: -23.5505, lon: -46.6333, elev: 760 },
@@ -94,12 +158,40 @@ export function AgentSwarmPanel({
   const [explainLoading, setExplainLoading] = useState(false)
   const [explainData, setExplainData] = useState<ExplainResponse | null>(null)
   const [copiedMpc, setCopiedMpc] = useState(false)
+  const browserSimbadTriedRef = useRef<Set<string>>(new Set())
 
   useEffect(() => {
     setManualLat(String(observer.latitude))
     setManualLon(String(observer.longitude))
     setManualElev(String(observer.elevationM))
   }, [observer])
+
+  useEffect(() => {
+    if (candidate.crossMatch.simbad.status !== 'not_run') return
+    if (browserSimbadTriedRef.current.has(candidate.id)) return
+    browserSimbadTriedRef.current.add(candidate.id)
+
+    void (async () => {
+      const simbadRes = await tryBrowserSimbadTap(candidate)
+      if (!simbadRes) return
+      const nextCrossMatch = { ...candidate.crossMatch, simbad: simbadRes }
+      const nextSkeptic = evaluateSkepticRules({
+        id: candidate.id,
+        archive: candidate.archive,
+        detections: candidate.detections,
+        scoutMetrics: candidate.scoutMetrics,
+        ztfMetrics: candidate.ztfMetrics,
+        crossMatch: nextCrossMatch,
+        evidence: candidate.evidence,
+      })
+      onCandidateUpdated({
+        ...candidate,
+        crossMatch: nextCrossMatch,
+        skeptic: nextSkeptic,
+      })
+    })()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [candidate.id])
 
   const visibility = useMemo(
     () => computeVisibilityReport(candidate.ra, candidate.dec, candidate.motion, observer),
@@ -161,10 +253,26 @@ export function AgentSwarmPanel({
         skeptic?: SkyCandidate['skeptic']
       }
       if (json.ok && json.crossMatch && json.skeptic) {
+        let nextCrossMatch = json.crossMatch
+        if (nextCrossMatch.simbad.status === 'not_run') {
+          const browserSimbad = await tryBrowserSimbadTap(candidate)
+          if (browserSimbad) {
+            nextCrossMatch = { ...nextCrossMatch, simbad: browserSimbad }
+          }
+        }
+        const nextSkeptic = evaluateSkepticRules({
+          id: candidate.id,
+          archive: candidate.archive,
+          detections: candidate.detections,
+          scoutMetrics: candidate.scoutMetrics,
+          ztfMetrics: candidate.ztfMetrics,
+          crossMatch: nextCrossMatch,
+          evidence: candidate.evidence,
+        })
         onCandidateUpdated({
           ...candidate,
-          crossMatch: json.crossMatch,
-          skeptic: json.skeptic,
+          crossMatch: nextCrossMatch,
+          skeptic: nextSkeptic,
         })
       }
     } finally {
