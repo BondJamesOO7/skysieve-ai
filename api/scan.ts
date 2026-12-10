@@ -1,186 +1,468 @@
-export interface SkyCandidate {
-  id: string
-  archive: 'ZTF / ALeRCE' | 'NASA JPL Scout'
-  classification: string
-  anomalyScore: number
-  isUncatalogued: boolean
+import { runBatchCrossMatch } from './_lib/crossmatch'
+import { evaluateSkepticRules } from './_lib/skeptic'
+import type {
+  LightCurvePoint,
+  MotionTelemetry,
+  ScanResponse,
+  SkyCandidate,
+} from './_lib/types'
+
+const DETAIL_CACHE_TTL_MS = 10 * 60 * 1000
+const scoutEphemerisCache = new Map<string, { expiresAt: number; data: ScoutEphMedian | null }>()
+const alerceDetectionsCache = new Map<string, { expiresAt: number; data: ALeRCEDetectionRow[] | null }>()
+
+interface ScoutEphMedian {
   ra: number
   dec: number
-  magnitude: number
-  detections: number
-  lastSeenUtc: string
-  explorerUrl: string
-  agentSummary: string
-  metrics: {
-    rateOfChange: string
-    catalogMatch: string
-    priority: 'HIGH' | 'MEDIUM' | 'LOW'
-  }
+  dra: number | null
+  ddec: number | null
+  rate: number | null
+  pa: number | null
+  vmag: number | null
+  elong: number | null
+  moon: number | null
 }
 
-function buildUrl(parts: string[], path: string): string {
-  return `https://${parts.join('.')}${path}`
-}
-
-async function fetchZtfAlerts(limit = 18): Promise<SkyCandidate[]> {
-  try {
-    const url = buildUrl(
-      ['api', 'alerce', 'online'],
-      `/ztf/v1/objects/?page=1&page_size=${limit}&order_by=lastmjd&order_mode=DESC`,
-    )
-    const res = await fetch(url, { headers: { 'User-Agent': 'SkySieve-AI/0.1' } })
-    if (!res.ok) return []
-    const json = (await res.json()) as {
-      items?: Array<{
-        oid?: string
-        meanra?: number
-        meandec?: number
-        ndet?: number
-        classrf?: string
-        pclassrf?: number
-        lastmjd?: number
-      }>
-    }
-
-    const items = Array.isArray(json.items) ? json.items : []
-    return items
-      .filter((item) => item?.oid && typeof item.meanra === 'number' && typeof item.meandec === 'number')
-      .map((item) => {
-        const oid = String(item.oid)
-        const ra = Number(item.meanra!.toFixed(5))
-        const dec = Number(item.meandec!.toFixed(5))
-        const ndet = Number(item.ndet ?? 1)
-        const rawClass = (item.classrf || 'Unclassified Transient').toUpperCase()
-        const prob = typeof item.pclassrf === 'number' ? item.pclassrf : 0.42
-        const isUncatalogued = prob < 0.65 || rawClass.includes('SN') || rawClass.includes('UNKNOWN')
-        const mjd = typeof item.lastmjd === 'number' ? item.lastmjd : 61380
-        const isoDate = new Date((mjd - 40587) * 86400 * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC'
-
-        const baseScore = Math.round(
-          Math.min(99, Math.max(28, (1 - prob) * 65 + Math.min(25, ndet * 1.4) + (isUncatalogued ? 14 : 0))),
-        )
-        const priority: 'HIGH' | 'MEDIUM' | 'LOW' = baseScore >= 76 ? 'HIGH' : baseScore >= 54 ? 'MEDIUM' : 'LOW'
-
-        const agentSummary = isUncatalogued
-          ? `Low classifier confidence (${Math.round(prob * 100)}% ${rawClass}) across ${ndet} ZTF epochs at RA ${ra}°, Dec ${dec}°. Flagged for spectroscopic & Pan-STARRS cross-match.`
-          : `Consistent ${rawClass} light-curve signature (${Math.round(prob * 100)}% RF confidence) over ${ndet} detections; archived as baseline control.`
-
-        return {
-          id: oid,
-          archive: 'ZTF / ALeRCE',
-          classification: rawClass,
-          anomalyScore: baseScore,
-          isUncatalogued,
-          ra,
-          dec,
-          magnitude: Number((17.4 + ((oid.charCodeAt(oid.length - 1) % 35) / 10)).toFixed(2)),
-          detections: ndet,
-          lastSeenUtc: isoDate,
-          explorerUrl: buildUrl(['alerce', 'online'], `/object/${oid}`),
-          agentSummary,
-          metrics: {
-            rateOfChange: `${((baseScore % 19) * 0.04 + 0.05).toFixed(2)} mag/day`,
-            catalogMatch: isUncatalogued ? 'No stellar counterpart (<21.5 mag)' : `Matched (${rawClass})`,
-            priority,
-          },
-        }
-      })
-  } catch {
-    return []
-  }
+interface ALeRCEDetectionRow {
+  mjd?: number
+  fid?: number
+  magpsf?: number
+  sigmapsf?: number
+  rb?: number
+  drb?: number
+  ra?: number
+  dec?: number
+  isdiffpos?: number
 }
 
 function parseRaDegrees(raw: unknown): number {
-  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+  if (typeof raw === 'number' && Number.isFinite(raw)) return Number(raw.toFixed(5))
   const str = String(raw ?? '').trim()
   if (!str) return 0
   if (str.includes(':')) {
     const [h = '0', m = '0', s = '0'] = str.split(':')
     const hours = Number(h) + Number(m) / 60 + Number(s) / 3600
-    return Number.isFinite(hours) ? Number(((hours * 15) % 360).toFixed(4)) : 0
+    return Number.isFinite(hours) ? Number((((hours * 15) % 360 + 360) % 360).toFixed(5)) : 0
   }
   const num = Number(str)
-  return Number.isFinite(num) ? Number(num.toFixed(4)) : 0
+  return Number.isFinite(num) ? Number(num.toFixed(5)) : 0
 }
 
-async function fetchNasaNeoScout(limit = 10): Promise<SkyCandidate[]> {
+function parseDecDegrees(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return Number(raw.toFixed(5))
+  const str = String(raw ?? '').trim()
+  if (!str) return 0
+  if (str.includes(':')) {
+    const sign = str.startsWith('-') ? -1 : 1
+    const clean = str.replace(/^[+-]/, '')
+    const [d = '0', m = '0', s = '0'] = clean.split(':')
+    const val = sign * (Math.abs(Number(d)) + Number(m) / 60 + Number(s) / 3600)
+    return Number.isFinite(val) ? Number(val.toFixed(5)) : 0
+  }
+  const num = Number(str)
+  return Number.isFinite(num) ? Number(num.toFixed(5)) : 0
+}
+
+function toFiniteNumber(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null
+  const n = Number(raw)
+  return Number.isFinite(n) ? n : null
+}
+
+function median(values: number[]): number | null {
+  if (values.length === 0) return null
+  const sorted = [...values].sort((a, b) => a - b)
+  const mid = Math.floor(sorted.length / 2)
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid]
+}
+
+async function fetchJsonTimeout<T>(url: string, timeoutMs = 2800): Promise<T | null> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    const url = buildUrl(['ssd-api', 'jpl', 'nasa', 'gov'], '/scout.api')
-    const res = await fetch(url, { headers: { 'User-Agent': 'SkySieve-AI/0.1' } })
-    if (!res.ok) return []
-    const json = (await res.json()) as {
-      data?: Array<{
-        objectName?: string
-        ra?: string
-        dec?: string
-        Vmag?: string
-        nObs?: number
-        lastRun?: string
-        neoScore?: number
-        phaScore?: number
-      }>
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'SkySieve-AI/0.2' },
+    })
+    if (!res.ok) return null
+    return (await res.json()) as T
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function fetchScoutEphemeris(tdes: string): Promise<ScoutEphMedian | null> {
+  const cached = scoutEphemerisCache.get(tdes)
+  if (cached && cached.expiresAt > Date.now()) return cached.data
+
+  const url = `https://ssd-api.jpl.nasa.gov/scout.api?tdes=${encodeURIComponent(tdes)}&eph-start=now`
+  const json = await fetchJsonTimeout<{
+    eph?: Array<{
+      median?: {
+        ra?: string | number
+        dec?: string | number
+        dra?: string | number
+        ddec?: string | number
+        rate?: string | number
+        pa?: string | number
+        vmag?: string | number
+        elong?: string | number
+        moon?: string | number
+      }
+    }>
+  }>(url, 2600)
+
+  const med = json?.eph?.[0]?.median
+  if (!med) {
+    scoutEphemerisCache.set(tdes, { expiresAt: Date.now() + 2 * 60 * 1000, data: null })
+    return null
+  }
+
+  const parsed: ScoutEphMedian = {
+    ra: parseRaDegrees(med.ra),
+    dec: parseDecDegrees(med.dec),
+    dra: toFiniteNumber(med.dra),
+    ddec: toFiniteNumber(med.ddec),
+    rate: toFiniteNumber(med.rate),
+    pa: toFiniteNumber(med.pa),
+    vmag: toFiniteNumber(med.vmag),
+    elong: toFiniteNumber(med.elong),
+    moon: toFiniteNumber(med.moon),
+  }
+  scoutEphemerisCache.set(tdes, { expiresAt: Date.now() + DETAIL_CACHE_TTL_MS, data: parsed })
+  return parsed
+}
+
+async function fetchAlerceDetections(oid: string): Promise<ALeRCEDetectionRow[] | null> {
+  const cached = alerceDetectionsCache.get(oid)
+  if (cached && cached.expiresAt > Date.now()) return cached.data
+
+  const url = `https://api.alerce.online/ztf/v1/objects/${encodeURIComponent(oid)}/detections`
+  const json = await fetchJsonTimeout<unknown>(url, 2600)
+  if (!Array.isArray(json)) {
+    alerceDetectionsCache.set(oid, { expiresAt: Date.now() + 2 * 60 * 1000, data: null })
+    return null
+  }
+  const rows = json as ALeRCEDetectionRow[]
+  alerceDetectionsCache.set(oid, { expiresAt: Date.now() + DETAIL_CACHE_TTL_MS, data: rows })
+  return rows
+}
+
+function fidToBand(fid: unknown): 'g' | 'r' | 'i' | 'unknown' {
+  if (fid === 1) return 'g'
+  if (fid === 2) return 'r'
+  if (fid === 3) return 'i'
+  return 'unknown'
+}
+
+function computeScatterArcsec(rows: ALeRCEDetectionRow[]): number | null {
+  const pts = rows.filter((r) => typeof r.ra === 'number' && typeof r.dec === 'number')
+  if (pts.length < 2) return null
+  const meanRa = pts.reduce((s, p) => s + p.ra!, 0) / pts.length
+  const meanDec = pts.reduce((s, p) => s + p.dec!, 0) / pts.length
+  const cosDec = Math.cos((meanDec * Math.PI) / 180)
+  const sq = pts.map((p) => {
+    const dRaArcsec = (p.ra! - meanRa) * cosDec * 3600
+    const dDecArcsec = (p.dec! - meanDec) * 3600
+    return dRaArcsec ** 2 + dDecArcsec ** 2
+  })
+  const rms = Math.sqrt(sq.reduce((a, b) => a + b, 0) / pts.length)
+  return Number(rms.toFixed(3))
+}
+
+async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length)
+  let cursor = 0
+  async function worker() {
+    while (cursor < items.length) {
+      const idx = cursor++
+      out[idx] = await fn(items[idx])
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, Math.max(1, items.length)) }, () => worker()))
+  return out
+}
+
+async function fetchNasaNeoScout(limit = 8): Promise<Omit<SkyCandidate, 'crossMatch' | 'skeptic'>[]> {
+  const summaryUrl = 'https://ssd-api.jpl.nasa.gov/scout.api'
+  const json = await fetchJsonTimeout<{
+    data?: Array<{
+      objectName?: string
+      ra?: string | number
+      dec?: string | number
+      Vmag?: string | number
+      H?: string | number
+      nObs?: string | number
+      arc?: string | number
+      rmsN?: string | number
+      rate?: string | number
+      lastRun?: string
+      neoScore?: string | number
+      phaScore?: string | number
+      unc?: string | number
+      uncP1?: string | number
+      elong?: string | number
+    }>
+  }>(summaryUrl, 3500)
+
+  const rows = Array.isArray(json?.data) ? json.data.slice(0, limit) : []
+  if (rows.length === 0) return []
+
+  return mapWithConcurrency(rows, 4, async (row) => {
+    const name = String(row.objectName || 'NEOCP-UNKNOWN')
+    const eph = await fetchScoutEphemeris(name)
+
+    const ra = eph ? eph.ra : parseRaDegrees(row.ra)
+    const dec = eph ? eph.dec : parseDecDegrees(row.dec)
+    const vmag = eph?.vmag ?? toFiniteNumber(row.Vmag)
+    const absH = toFiniteNumber(row.H)
+    const nObs = toFiniteNumber(row.nObs) ?? 0
+    const arcHours = toFiniteNumber(row.arc)
+    const rmsNArcsec = toFiniteNumber(row.rmsN)
+    const neoScore = toFiniteNumber(row.neoScore)
+    const phaScore = toFiniteNumber(row.phaScore)
+    const uncArcmin = toFiniteNumber(row.unc)
+    const uncP1Arcmin = toFiniteNumber(row.uncP1)
+    const summaryRate = toFiniteNumber(row.rate)
+    const solarElongDeg = eph?.elong ?? toFiniteNumber(row.elong)
+    const lunarSepDeg = eph?.moon ?? null
+
+    let motion: MotionTelemetry
+    if (eph && eph.dra !== null && eph.ddec !== null) {
+      motion = {
+        available: true,
+        basis: 'jpl_scout_ephemeris_median',
+        posRateArcsecMin: eph.rate ?? Number(Math.hypot(eph.dra, eph.ddec).toFixed(2)),
+        paDeg: eph.pa,
+        dRaArcsecMin: eph.dra,
+        dDecArcsecMin: eph.ddec,
+        note: `JPL Scout Mode E median velocity: dRA=${eph.dra}"/min (includes cos(Dec)), dDec=${eph.ddec}"/min, PA=${eph.pa ?? 'n/a'}°`,
+      }
+    } else if (summaryRate !== null) {
+      motion = {
+        available: false,
+        basis: 'jpl_scout_rate_only',
+        posRateArcsecMin: summaryRate,
+        paDeg: null,
+        dRaArcsecMin: null,
+        dDecArcsecMin: null,
+        note: `Scout summary rate ${summaryRate}"/min available, but Mode E PA/dRA/dDec was not returned; +12h direction cannot be inferred.`,
+      }
+    } else {
+      motion = {
+        available: false,
+        basis: 'unavailable',
+        posRateArcsecMin: null,
+        paDeg: null,
+        dRaArcsecMin: null,
+        dDecArcsecMin: null,
+        note: 'No velocity vector available from Scout.',
+      }
     }
 
-    const rows = Array.isArray(json.data) ? json.data.slice(0, limit) : []
-    return rows.map((row, idx) => {
-      const name = row.objectName || `NEOCP-${idx + 1}`
-      const ra = parseRaDegrees(row.ra)
-      const dec = Number(row.dec ?? 0)
-      const vmag = Number(row.Vmag ?? 20.5)
-      const nObs = Number(row.nObs ?? 4)
-      const neoScore = Number(row.neoScore ?? 85)
-      const phaScore = Number(row.phaScore ?? 12)
-      const anomalyScore = Math.min(99, Math.max(45, Math.round(neoScore * 0.72 + phaScore * 0.45 + (nObs < 8 ? 15 : 4))))
-      const priority: 'HIGH' | 'MEDIUM' | 'LOW' = anomalyScore >= 78 ? 'HIGH' : anomalyScore >= 58 ? 'MEDIUM' : 'LOW'
+    return {
+      id: name,
+      archive: 'NASA JPL Scout',
+      classification: (phaScore ?? 0) >= 20 ? 'NEOCP · PHA CANDIDATE' : 'NEOCP TRACKLET (UNCONFIRMED)',
+      ra,
+      dec,
+      apparentMagnitude: vmag !== null ? Number(vmag.toFixed(2)) : null,
+      apparentMagnitudeBand: vmag !== null ? 'V' : null,
+      absoluteMagnitudeH: absH !== null ? Number(absH.toFixed(2)) : null,
+      detections: nObs,
+      lastSeenUtc: row.lastRun ? `${row.lastRun} UTC` : 'Live NEOCP feed',
+      scoutMetrics: {
+        arcHours,
+        rmsNArcsec,
+        neoScore,
+        phaScore,
+        uncArcmin,
+        uncP1Arcmin,
+        solarElongDeg,
+        lunarSepDeg,
+      },
+      ztfMetrics: null,
+      lightCurve: [],
+      motion,
+      evidence: {
+        apiSummaryUrl: summaryUrl,
+        apiEphemerisUrl: `https://ssd-api.jpl.nasa.gov/scout.api?tdes=${encodeURIComponent(name)}&eph-start=now`,
+        detectionsApiUrl: null,
+        probabilitiesApiUrl: null,
+        explorerUrl: `https://cneos.jpl.nasa.gov/scout/#/object/${encodeURIComponent(name)}`,
+      },
+    }
+  })
+}
 
-      return {
-        id: name,
-        archive: 'NASA JPL Scout',
-        classification: phaScore >= 20 ? 'PHA / NEO CANDIDATE' : 'UNCERTAIN NEO ARC',
-        anomalyScore,
-        isUncatalogued: true,
-        ra,
-        dec: Number.isFinite(dec) ? Number(dec.toFixed(4)) : 0,
-        magnitude: Number.isFinite(vmag) ? Number(vmag.toFixed(2)) : 20.4,
-        detections: nObs,
-        lastSeenUtc: row.lastRun ? `${row.lastRun} UTC` : 'Live NEOCP feed',
-        explorerUrl: buildUrl(['cneos', 'jpl', 'nasa', 'gov'], `/scout/#/object/${encodeURIComponent(name)}`),
-        agentSummary: `Unconfirmed Minor Planet Center tracklet (${nObs} astrometric obs, V=${vmag.toFixed(1)} mag, NEO score ${neoScore}%). Short orbital arc requires follow-up before ephemeris uncertainty grows.`,
-        metrics: {
-          rateOfChange: `${(1.2 + (idx % 5) * 0.65).toFixed(2)} arcsec/min`,
-          catalogMatch: 'Unconfirmed NEOCP Tracklet',
-          priority,
-        },
-      }
-    })
-  } catch {
-    return []
-  }
+async function fetchZtfAlerts(limit = 10): Promise<Omit<SkyCandidate, 'crossMatch' | 'skeptic'>[]> {
+  const listUrl = `https://api.alerce.online/ztf/v1/objects/?page=1&page_size=${limit}&order_by=lastmjd&order_mode=DESC`
+  const json = await fetchJsonTimeout<{
+    items?: Array<{
+      oid?: string
+      meanra?: number
+      meandec?: number
+      ndet?: number
+      classrf?: string
+      pclassrf?: number
+      lastmjd?: number
+    }>
+  }>(listUrl, 3500)
+
+  const items = Array.isArray(json?.items)
+    ? json.items.filter((i) => i?.oid && typeof i.meanra === 'number' && typeof i.meandec === 'number')
+    : []
+
+  if (items.length === 0) return []
+
+  return mapWithConcurrency(items, 4, async (item) => {
+    const oid = String(item.oid)
+    const ra = Number(item.meanra!.toFixed(5))
+    const dec = Number(item.meandec!.toFixed(5))
+    const ndet = Number(item.ndet ?? 0)
+    const rfClass = item.classrf ? String(item.classrf).toUpperCase() : null
+    const rfProb = typeof item.pclassrf === 'number' ? Number(item.pclassrf.toFixed(3)) : null
+    const mjd = typeof item.lastmjd === 'number' ? item.lastmjd : null
+    const isoDate =
+      mjd !== null
+        ? new Date((mjd - 40587) * 86400 * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC'
+        : 'Unknown epoch'
+
+    const detRows = await fetchAlerceDetections(oid)
+    const detectionsFetched = detRows !== null
+    const sortedDet = (detRows ?? [])
+      .filter((d) => typeof d.mjd === 'number' && typeof d.magpsf === 'number')
+      .sort((a, b) => a.mjd! - b.mjd!)
+
+    const lightCurve: LightCurvePoint[] = sortedDet.slice(-30).map((d) => ({
+      mjd: Number(d.mjd!.toFixed(5)),
+      magpsf: Number(d.magpsf!.toFixed(3)),
+      sigmapsf: typeof d.sigmapsf === 'number' ? Number(d.sigmapsf.toFixed(3)) : null,
+      band: fidToBand(d.fid),
+      rb: typeof d.rb === 'number' ? Number(d.rb.toFixed(3)) : null,
+      drb: typeof d.drb === 'number' ? Number(d.drb.toFixed(3)) : null,
+      isdiffpos: typeof d.isdiffpos === 'number' ? d.isdiffpos : null,
+    }))
+
+    const latestPt = lightCurve[lightCurve.length - 1] ?? null
+    const rbValues = (detRows ?? []).map((d) => d.rb).filter((v): v is number => typeof v === 'number')
+    const drbValues = (detRows ?? []).map((d) => d.drb).filter((v): v is number => typeof v === 'number')
+    const diffFlags = (detRows ?? []).map((d) => d.isdiffpos).filter((v): v is number => typeof v === 'number')
+    const posDiffFraction =
+      diffFlags.length > 0
+        ? Number((diffFlags.filter((v) => v === 1).length / diffFlags.length).toFixed(3))
+        : null
+    const scatter = detRows ? computeScatterArcsec(detRows) : null
+
+    const motion: MotionTelemetry = {
+      available: true,
+      basis: 'ztf_detection_scatter',
+      posRateArcsecMin: 0,
+      paDeg: null,
+      dRaArcsecMin: 0,
+      dDecArcsecMin: 0,
+      note:
+        scatter !== null
+          ? `Stationary sky transient alert (multi-epoch RMS scatter ${scatter}" across ${sortedDet.length} ZTF detections); +12h position equals current RA/Dec.`
+          : 'Stationary ZTF alert coordinates; +12h position equals current RA/Dec.',
+    }
+
+    return {
+      id: oid,
+      archive: 'ZTF / ALeRCE',
+      classification: rfClass ?? 'UNCLASSIFIED ZTF ALERT',
+      ra,
+      dec,
+      apparentMagnitude: latestPt ? latestPt.magpsf : null,
+      apparentMagnitudeBand: latestPt ? latestPt.band : null,
+      absoluteMagnitudeH: null,
+      detections: ndet,
+      lastSeenUtc: isoDate,
+      scoutMetrics: null,
+      ztfMetrics: {
+        rfClass,
+        rfProb,
+        medianRb: median(rbValues) !== null ? Number(median(rbValues)!.toFixed(3)) : null,
+        medianDrb: median(drbValues) !== null ? Number(median(drbValues)!.toFixed(3)) : null,
+        positiveDiffFraction: posDiffFraction,
+        astrometricScatterArcsec: scatter,
+        detectionsFetched,
+      },
+      lightCurve,
+      motion,
+      evidence: {
+        apiSummaryUrl: listUrl,
+        apiEphemerisUrl: null,
+        detectionsApiUrl: `https://api.alerce.online/ztf/v1/objects/${encodeURIComponent(oid)}/detections`,
+        probabilitiesApiUrl: `https://api.alerce.online/ztf/v1/objects/${encodeURIComponent(oid)}/probabilities`,
+        explorerUrl: `https://alerce.online/object/${encodeURIComponent(oid)}`,
+      },
+    }
+  })
 }
 
 export default async function handler(req: any, res: any) {
   const mode = String(req?.query?.mode || 'all')
-  const [ztf, nasa] = await Promise.all([
-    mode === 'nasa' ? Promise.resolve([]) : fetchZtfAlerts(18),
-    mode === 'ztf' ? Promise.resolve([]) : fetchNasaNeoScout(10),
+  const [nasaRaw, ztfRaw] = await Promise.all([
+    mode === 'ztf' ? Promise.resolve([]) : fetchNasaNeoScout(8),
+    mode === 'nasa' ? Promise.resolve([]) : fetchZtfAlerts(10),
   ])
 
-  const combined = [...nasa, ...ztf].sort((a, b) => b.anomalyScore - a.anomalyScore)
-  const highPriorityCount = combined.filter((c) => c.metrics.priority === 'HIGH').length
-  const uncataloguedCount = combined.filter((c) => c.isUncatalogued).length
+  const rawCombined = [...nasaRaw, ...ztfRaw]
 
-  return res.status(200).json({
+  const crossMatchMap = await runBatchCrossMatch(
+    rawCombined.map((c) => ({ id: c.id, ra: c.ra, dec: c.dec })),
+    { maxBudgetMs: 4800, concurrency: 2, spacingMs: 140 },
+  )
+
+  const candidates: SkyCandidate[] = rawCombined
+    .map((item) => {
+      const crossMatch = crossMatchMap.get(item.id)!
+      const skeptic = evaluateSkepticRules({
+        id: item.id,
+        archive: item.archive,
+        detections: item.detections,
+        scoutMetrics: item.scoutMetrics,
+        ztfMetrics: item.ztfMetrics,
+        crossMatch,
+        evidence: item.evidence,
+      })
+      return {
+        ...item,
+        crossMatch,
+        skeptic,
+      }
+    })
+    .sort((a, b) => b.skeptic.heuristicScore - a.skeptic.heuristicScore)
+
+  const noCrossMatchCount = candidates.filter(
+    (c) => c.crossMatch.simbad.status === 'no_match' && c.crossMatch.gaia.status === 'no_match',
+  ).length
+  const crossMatchIncompleteCount = candidates.filter(
+    (c) => c.crossMatch.simbad.status === 'not_run' || c.crossMatch.gaia.status === 'not_run',
+  ).length
+
+  const payload: ScanResponse = {
     ok: true,
     scannedAt: new Date().toISOString(),
-    archivesQueried: ['ZTF / ALeRCE Public Stream (Caltech)', 'NASA JPL CNEOS Scout API'],
+    archivesQueried: [
+      'NASA JPL CNEOS Scout API (Mode S + Mode E)',
+      'ZTF / ALeRCE v1 API (/objects + /detections)',
+      'SIMBAD TAP (3.0" cone search)',
+      'ESA Gaia DR3 TAP (3.0" cone search)',
+    ],
     batchStats: {
-      objectsScanned: combined.length,
-      highPriorityAnomalies: highPriorityCount,
-      uncataloguedCandidates: uncataloguedCount,
-      estimatedTokensUsed: combined.length * 420,
-      costPerThousandObjectsUsd: 0.14,
-      projectedObjectsPer1kGrant: 7_140_000,
+      objectsScanned: candidates.length,
+      highPriorityHeuristic: candidates.filter((c) => c.skeptic.priority === 'HIGH').length,
+      noCrossMatchCount,
+      crossMatchIncompleteCount,
+      measuredTokensInSweep: 0,
+      measuredCostInSweepUsd: 0,
     },
-    candidates: combined,
-  })
+    candidates,
+  }
+
+  return res.status(200).json(payload)
 }
