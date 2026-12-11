@@ -103,6 +103,7 @@ export function ArchivalBacktestPanel({
     total: 0,
     failed: 0,
   })
+  const [skippedLog, setSkippedLog] = useState<Array<{ oid: string; reason: string }>>([])
   const [evaluated, setEvaluated] = useState<BacktestEvaluatedObject[]>([])
   const [error, setError] = useState<string | null>(null)
   const [variantTab, setVariantTab] = useState<'first_alert' | 'first_3_days'>('first_alert')
@@ -122,6 +123,7 @@ export function ArchivalBacktestPanel({
         setDataset(json.items)
         setDatasetLabel(`expanded-frozen-${json.items.length}-objects`)
         setEvaluated([])
+        setSkippedLog([])
         setVisionResults({})
       } else {
         setError('Could not expand dataset from ALeRCE/BTS.')
@@ -138,6 +140,7 @@ export function ArchivalBacktestPanel({
     setAbortFlag(false)
     setError(null)
     setEvaluated([])
+    setSkippedLog([])
     setVisionResults({})
     setProgress({ done: 0, total: dataset.length, failed: 0 })
 
@@ -146,33 +149,48 @@ export function ArchivalBacktestPanel({
 
     for (let i = 0; i < dataset.length; i += 1) {
       if (abortFlag) break
-      const slice = [dataset[i]]
-      let succeeded = false
-      for (let attempt = 0; attempt < 2 && !succeeded; attempt++) {
+      const item = dataset[i]
+      let handled = false
+      let lastFailReason = 'Timeout / HTTP 504'
+
+      for (let attempt = 0; attempt < 2 && !handled; attempt++) {
         try {
           const res = await fetch('/api/backtest', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ items: slice }),
+            body: JSON.stringify({ items: [item] }),
           })
           if (res.ok) {
-            const json = (await res.json()) as { ok: boolean; evaluated?: BacktestEvaluatedObject[] }
+            const json = (await res.json()) as {
+              ok: boolean
+              evaluated?: BacktestEvaluatedObject[]
+              skipped?: Array<{ oid: string; reason: string }>
+            }
             if (json.ok && Array.isArray(json.evaluated) && json.evaluated.length > 0) {
               setEvaluated((prev) => [...prev, ...json.evaluated!])
-              succeeded = true
+              handled = true
+            } else if (Array.isArray(json.skipped) && json.skipped.length > 0) {
+              lastFailReason = json.skipped[0].reason
+              if (!lastFailReason.includes('timeout')) break
             }
+          } else {
+            lastFailReason = `HTTP ${res.status}`
           }
-        } catch {
-          // Retry once
+        } catch (err) {
+          lastFailReason = err instanceof Error ? err.message : 'Network error'
         }
-        if (!succeeded && attempt === 0) {
-          await new Promise((r) => window.setTimeout(r, 400))
+        if (!handled && attempt === 0) {
+          await new Promise((r) => window.setTimeout(r, 350))
         }
       }
-      if (!succeeded) failedCount += 1
+
+      if (!handled) {
+        failedCount += 1
+        setSkippedLog((prev) => [...prev, { oid: item.oid, reason: lastFailReason }])
+      }
       doneCount += 1
       setProgress({ done: doneCount, total: dataset.length, failed: failedCount })
-      await new Promise((r) => window.setTimeout(r, 250))
+      await new Promise((r) => window.setTimeout(r, 200))
     }
     setRunning(false)
   }
@@ -182,11 +200,17 @@ export function ArchivalBacktestPanel({
     setVisionRunning(true)
     setVisionNotice(null)
 
+    // Prioritize 2023+ objects first (avro.alerce.online cutouts are reliably available for newer alerts)
+    const sortNewestFirst = (a: BacktestEvaluatedObject, b: BacktestEvaluatedObject) =>
+      b.seed.oid.localeCompare(a.seed.oid)
+
     const realPool = evaluated
       .filter((e) => e.firstAlertCandid && (e.seed.expectedClass === 'SN' || e.seed.expectedClass === 'AGN' || e.seed.expectedClass === 'CV_STAR'))
+      .sort(sortNewestFirst)
       .slice(0, 5)
     const bogusPool = evaluated
       .filter((e) => e.firstAlertCandid && e.seed.expectedClass === 'BOGUS_ARTIFACT')
+      .sort(sortNewestFirst)
       .slice(0, 5)
     const sample = [...realPool, ...bogusPool]
 
@@ -224,6 +248,7 @@ export function ArchivalBacktestPanel({
       datasetVersion: datasetLabel,
       exportedAtUtc: new Date().toISOString(),
       seedList: dataset,
+      skippedObjects: skippedLog,
       metricsFirstAlert_t0: mAlert,
       metricsFirst3Days_t0Plus72h: m3Days,
       evaluatedObjects: evaluated,
@@ -389,10 +414,17 @@ export function ArchivalBacktestPanel({
 
       {(running || progress.failed > 0) && (
         <div style={{ fontSize: 11, fontFamily: 'monospace', color: progress.failed > 0 ? '#fbbf24' : '#7dd3fc' }}>
-          {running
-            ? `Evaluating truncated t0 & t0+72h (1 object/call): ${progress.done} / ${progress.total}`
-            : `Completed ${evaluated.length}/${progress.total}`}
-          {progress.failed > 0 ? ` · ${progress.failed} request(s) failed/timed out` : ''}
+          <div>
+            {running
+              ? `Evaluating truncated t0 & t0+72h (1 object/call): ${progress.done} / ${progress.total}`
+              : `Completed ${evaluated.length}/${progress.total}`}
+            {progress.failed > 0 ? ` · ${progress.failed} skipped` : ''}
+          </div>
+          {skippedLog.length > 0 && (
+            <div style={{ fontSize: 10, color: '#fda4af', marginTop: 3 }}>
+              Skipped: {skippedLog.map((s) => `${s.oid} (${s.reason})`).join(' · ')}
+            </div>
+          )}
         </div>
       )}
 
