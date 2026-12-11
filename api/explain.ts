@@ -14,6 +14,33 @@ interface VisibilityContext {
   projectedPlus12hDec: number | null
 }
 
+// Per-IP sliding window rate limiter + per-object response cache
+const IP_WINDOW_MS = 10 * 60 * 1000
+const MAX_REQUESTS_PER_IP = 12
+const OBJECT_CACHE_TTL_MS = 15 * 60 * 1000
+const ipRequestTimestamps = new Map<string, number[]>()
+const explainObjectCache = new Map<string, { expiresAt: number; response: ExplainResponse }>()
+
+function getClientIp(req: any): string {
+  const fwd = req?.headers?.['x-forwarded-for']
+  if (typeof fwd === 'string' && fwd.length > 0) return fwd.split(',')[0].trim()
+  return String(req?.socket?.remoteAddress || 'unknown')
+}
+
+function checkIpRateLimit(ip: string): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now()
+  const history = (ipRequestTimestamps.get(ip) ?? []).filter((t) => now - t < IP_WINDOW_MS)
+  if (history.length >= MAX_REQUESTS_PER_IP) {
+    const oldest = history[0]
+    const retryAfterSec = Math.max(1, Math.ceil((IP_WINDOW_MS - (now - oldest)) / 1000))
+    ipRequestTimestamps.set(ip, history)
+    return { allowed: false, retryAfterSec }
+  }
+  history.push(now)
+  ipRequestTimestamps.set(ip, history)
+  return { allowed: true, retryAfterSec: 0 }
+}
+
 function buildDeterministicFallback(
   candidate: SkyCandidate,
   vis: VisibilityContext | undefined,
@@ -57,7 +84,7 @@ function buildPromptPayload(candidate: SkyCandidate, vis?: VisibilityContext) {
     scoutMetrics: candidate.scoutMetrics,
     ztfMetrics: candidate.ztfMetrics,
     motion: candidate.motion,
-    crossMatch3Arcsec: {
+    crossMatch: {
       simbad: {
         status: candidate.crossMatch.simbad.status,
         reason: candidate.crossMatch.simbad.reason ?? null,
@@ -67,6 +94,11 @@ function buildPromptPayload(candidate: SkyCandidate, vis?: VisibilityContext) {
         status: candidate.crossMatch.gaia.status,
         reason: candidate.crossMatch.gaia.reason ?? null,
         matches: candidate.crossMatch.gaia.matches,
+      },
+      skybot: {
+        status: candidate.crossMatch.skybot.status,
+        reason: candidate.crossMatch.skybot.reason ?? null,
+        matches: candidate.crossMatch.skybot.matches,
       },
     },
     skepticRulesFired: candidate.skeptic.rules.map((r) => ({
@@ -104,11 +136,7 @@ async function discoverGeminiModels(apiKey: string): Promise<string[]> {
     const usable = (json.models ?? [])
       .filter((m) => m.name && Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
       .map((m) => m.name!.replace(/^models\//, ''))
-    const sorted = usable.sort((a, b) => {
-      const aFlash = a.includes('flash') ? 0 : 1
-      const bFlash = b.includes('flash') ? 0 : 1
-      return aFlash - bFlash
-    })
+    const sorted = usable.sort((a, b) => (a.includes('flash') ? 0 : 1) - (b.includes('flash') ? 0 : 1))
     cachedDiscoveredGeminiModels = sorted
     return sorted
   } catch {
@@ -198,7 +226,7 @@ async function callGemini(apiKey: string, payloadJson: string) {
         completionTokens,
         totalTokens,
         measuredCostUsd,
-        pricingBasis: 'est. $0.30/1M in + $2.50/1M out (Flash tier)',
+        pricingBasis: 'Estimated at paid Flash rates ($0.30/1M in + $2.50/1M out); $0.00 actual on free tier',
       }
     }
     return null
@@ -257,7 +285,7 @@ async function callOpenAI(apiKey: string, payloadJson: string) {
     completionTokens,
     totalTokens,
     measuredCostUsd,
-    pricingBasis: '$0.15/1M input + $0.60/1M output tokens',
+    pricingBasis: 'Estimated at paid rates ($0.15/1M in + $0.60/1M out)',
   }
 }
 
@@ -301,7 +329,7 @@ async function callAnthropic(apiKey: string, payloadJson: string) {
     completionTokens,
     totalTokens,
     measuredCostUsd,
-    pricingBasis: '$0.80/1M input + $4.00/1M output tokens',
+    pricingBasis: 'Estimated at paid rates ($0.80/1M in + $4.00/1M out)',
   }
 }
 
@@ -314,6 +342,38 @@ export default async function handler(req: any, res: any) {
   const visibility = req.body?.visibility as VisibilityContext | undefined
   if (!candidate || !candidate.id) {
     return res.status(400).json({ ok: false, error: 'Missing candidate payload' })
+  }
+
+  // Return cached per-object explanation before counting against rate limit
+  const cacheKey = `${candidate.id}:${candidate.crossMatch.simbad.status}:${candidate.crossMatch.gaia.status}:${candidate.crossMatch.skybot.status}`
+  const cached = explainObjectCache.get(cacheKey)
+  if (cached && cached.expiresAt > Date.now()) {
+    return res.status(200).json({ ...cached.response, cached: true })
+  }
+
+  const ip = getClientIp(req)
+  const rl = checkIpRateLimit(ip)
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec))
+    const fallback = buildDeterministicFallback(candidate, visibility, `rate-limited per IP; retry in ${rl.retryAfterSec}s`)
+    const out: ExplainResponse = {
+      ok: true,
+      candidateId: candidate.id,
+      llmStatus: 'rate_limited',
+      provider: null,
+      model: null,
+      errorMessage: `Rate limit reached (${MAX_REQUESTS_PER_IP} explain calls / 10 min per IP). Retry in ${rl.retryAfterSec}s.`,
+      skepticExplanation: fallback.skepticExplanation,
+      reporterDossier: fallback.reporterDossier,
+      usage: {
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        measuredCostUsd: 0,
+        pricingBasis: `Per-IP rate limit reached (retry in ${rl.retryAfterSec}s)`,
+      },
+    }
+    return res.status(429).json(out)
   }
 
   const geminiKey = process.env.GEMINI_API_KEY?.trim()
@@ -366,17 +426,19 @@ export default async function handler(req: any, res: any) {
         pricingBasis: result.pricingBasis,
       },
     }
+    explainObjectCache.set(cacheKey, { expiresAt: Date.now() + OBJECT_CACHE_TTL_MS, response: out })
     return res.status(200).json(out)
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'LLM request failed'
+    const is429 = msg.includes('HTTP 429')
     const fallback = buildDeterministicFallback(candidate, visibility, `LLM error: ${msg}`)
     const out: ExplainResponse = {
       ok: true,
       candidateId: candidate.id,
-      llmStatus: 'error',
+      llmStatus: is429 ? 'rate_limited' : 'error',
       provider: geminiKey ? 'Google Gemini' : openaiKey ? 'OpenAI' : 'Anthropic',
       model: null,
-      errorMessage: msg,
+      errorMessage: is429 ? 'Upstream Gemini free-tier quota/rate limit (HTTP 429). Please wait ~60s.' : msg,
       skepticExplanation: fallback.skepticExplanation,
       reporterDossier: fallback.reporterDossier,
       usage: {
@@ -384,9 +446,9 @@ export default async function handler(req: any, res: any) {
         completionTokens: 0,
         totalTokens: 0,
         measuredCostUsd: 0,
-        pricingBasis: `LLM call failed: ${msg}`,
+        pricingBasis: is429 ? 'Gemini upstream HTTP 429 quota/rate limit' : `LLM call failed: ${msg}`,
       },
     }
-    return res.status(200).json(out)
+    return res.status(is429 ? 429 : 200).json(out)
   }
 }
