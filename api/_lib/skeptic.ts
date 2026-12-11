@@ -163,13 +163,15 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
     }
   }
 
-  // Rule 4: Stationary catalog coincidence
+  // Rule 4: Stationary catalog coincidence (check MATCH before NOT_RUN!)
   const { simbad, gaia, skybot } = input.crossMatch
   const simbadOnlyPostDiscoverySn =
     Boolean(input.excludeSimbadSnFromRejection) &&
     simbad.status === 'match' &&
     simbad.matches.length > 0 &&
     simbad.matches.every((m) => /^SN/i.test(m.otype))
+
+  const hasRejectableMatch = (simbad.status === 'match' && !simbadOnlyPostDiscoverySn) || gaia.status === 'match'
 
   if (input.archive === 'NASA JPL Scout' || simbad.status === 'not_applicable' || gaia.status === 'not_applicable') {
     rules.push({
@@ -180,6 +182,21 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
       threshold: 'Stationary transients only',
       detail: 'Not applicable: moving Solar System tracklets do not match stationary background star catalogs.',
       evidenceUrl: input.evidence.explorerUrl,
+    })
+  } else if (hasRejectableMatch) {
+    const found: string[] = []
+    if (simbad.matches[0] && !simbadOnlyPostDiscoverySn) {
+      found.push(`SIMBAD: ${simbad.matches[0].mainId} [${simbad.matches[0].otype}] (${simbad.matches[0].sepArcsec}")`)
+    }
+    if (gaia.matches[0]) found.push(`Gaia DR3 ${gaia.matches[0].sourceId} (${gaia.matches[0].sepArcsec}")`)
+    rules.push({
+      id: 'catalog_coincidence',
+      label: 'Stationary Star Check (SIMBAD & Gaia DR3)',
+      status: 'FLAG',
+      value: found.join(' · '),
+      threshold: '0 matches in 3.0" cone',
+      detail: `Coincident catalog source(s) found within 3.0": ${found.join('; ')}.`,
+      evidenceUrl: simbad.matches[0] ? simbad.browserUrl : gaia.queryUrl,
     })
   } else if (simbadOnlyPostDiscoverySn && gaia.status !== 'match') {
     rules.push({
@@ -206,21 +223,6 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
       threshold: '0 matches in 3.0" cone',
       detail: `Catalog cone search incomplete (${notRunNames}).`,
       evidenceUrl: simbad.status === 'not_run' ? simbad.queryUrl : gaia.queryUrl,
-    })
-  } else if ((simbad.status === 'match' && !simbadOnlyPostDiscoverySn) || gaia.status === 'match') {
-    const found: string[] = []
-    if (simbad.matches[0] && !simbadOnlyPostDiscoverySn) {
-      found.push(`SIMBAD: ${simbad.matches[0].mainId} [${simbad.matches[0].otype}] (${simbad.matches[0].sepArcsec}")`)
-    }
-    if (gaia.matches[0]) found.push(`Gaia DR3 ${gaia.matches[0].sourceId} (${gaia.matches[0].sepArcsec}")`)
-    rules.push({
-      id: 'catalog_coincidence',
-      label: 'Stationary Star Check (SIMBAD & Gaia DR3)',
-      status: 'FLAG',
-      value: found.join(' · '),
-      threshold: '0 matches in 3.0" cone',
-      detail: `Coincident catalog source(s) found within 3.0": ${found.join('; ')}.`,
-      evidenceUrl: simbad.matches[0] ? simbad.browserUrl : gaia.queryUrl,
     })
   } else {
     rules.push({
@@ -355,8 +357,7 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
     const noveltyTerm = rfProb !== null && rfProb !== undefined ? Math.round((1 - rfProb) * 30) : 22
     const rbTerm = Math.round(rb * 30)
     const detTerm = Math.min(15, input.detections * 2)
-    const catMatchReject = (simbad.status === 'match' && !simbadOnlyPostDiscoverySn) || gaia.status === 'match' || skybot.status === 'match'
-    const catAdj = catMatchReject
+    const catAdj = hasRejectableMatch
       ? -14
       : (simbad.status === 'no_match' || simbadOnlyPostDiscoverySn) && gaia.status === 'no_match'
         ? 10
