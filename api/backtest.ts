@@ -42,19 +42,19 @@ const ARCHIVAL_COHORTS: Array<{
 }> = [
   {
     label: 'SNIa (Transient)',
-    url: 'https://api.alerce.online/ztf/v1/objects/?classifier=lc_classifier&class=SNIa&page=1&page_size=3&order_by=ndet&order_mode=DESC',
+    url: 'https://api.alerce.online/ztf/v1/objects/?classifier=lc_classifier&class=SNIa&page=1&page_size=10&order_by=ndet&order_mode=DESC',
   },
   {
     label: 'AGN (Known Extragalactic)',
-    url: 'https://api.alerce.online/ztf/v1/objects/?classifier=lc_classifier&class=AGN&page=1&page_size=3&order_by=ndet&order_mode=DESC',
+    url: 'https://api.alerce.online/ztf/v1/objects/?classifier=lc_classifier&class=AGN&page=1&page_size=10&order_by=ndet&order_mode=DESC',
   },
   {
     label: 'CV/Nova (Known Star)',
-    url: 'https://api.alerce.online/ztf/v1/objects/?classifier=lc_classifier&class=CV%2FNova&page=1&page_size=3&order_by=ndet&order_mode=DESC',
+    url: 'https://api.alerce.online/ztf/v1/objects/?classifier=lc_classifier&class=CV%2FNova&page=1&page_size=10&order_by=ndet&order_mode=DESC',
   },
   {
     label: 'Asteroid (Solar System)',
-    url: 'https://api.alerce.online/ztf/v1/objects/?classifier=stamp_classifier&class=asteroid&page=1&page_size=3',
+    url: 'https://api.alerce.online/ztf/v1/objects/?classifier=stamp_classifier&class=asteroid&page=1&page_size=10',
   },
 ]
 
@@ -135,11 +135,24 @@ export default async function handler(req: any, res: any) {
         const items = Array.isArray(json?.items)
           ? json.items.filter((i) => i?.oid && typeof i.meanra === 'number' && typeof i.meandec === 'number')
           : []
-        return items.map((item) => ({ group: c.label, listUrl: c.url, item }))
+        return { label: c.label, listUrl: c.url, items }
       }),
     )
 
-    const flat = cohortLists.flat()
+    const seenOids = new Set<string>()
+    const flat: Array<{ group: BacktestItem['groundTruthGroup']; listUrl: string; item: ALeRCEObjectRow }> = []
+    for (const cohort of cohortLists) {
+      let picked = 0
+      for (const item of cohort.items) {
+        const oid = String(item.oid)
+        if (seenOids.has(oid)) continue
+        seenOids.add(oid)
+        flat.push({ group: cohort.label, listUrl: cohort.listUrl, item })
+        picked += 1
+        if (picked >= 3) break
+      }
+    }
+
     const enriched = await mapWithConcurrency(flat, 6, async ({ group, listUrl, item }) => {
       const oid = String(item.oid)
       const ra = Number(item.meanra!.toFixed(5))
@@ -242,7 +255,7 @@ export default async function handler(req: any, res: any) {
 
     const crossMatchMap = await runBatchCrossMatch(
       enriched.map((e) => ({ id: e.base.id, ra: e.base.ra, dec: e.base.dec, epochIso: e.epochIso })),
-      { maxBudgetMs: 9500, concurrency: 3, spacingMs: 50 },
+      { maxBudgetMs: 16500, concurrency: 4, spacingMs: 40 },
     )
 
     const items: BacktestItem[] = enriched.map((e) => {
