@@ -11,7 +11,7 @@ const STAR_RADIUS_ARCSEC = 3
 const STAR_RADIUS_DEG = STAR_RADIUS_ARCSEC / 3600
 const SKYBOT_RADIUS_ARCSEC = 30
 const CACHE_TTL_MS = 30 * 60 * 1000
-const DEFAULT_BATCH_TIMEOUT_MS = 3800
+const DEFAULT_BATCH_TIMEOUT_MS = 4500
 const SINGLE_TIMEOUT_MS = 10000
 
 const STANDARD_HEADERS = {
@@ -32,12 +32,6 @@ const GAIA_MIRRORS = [
     endpoint: 'https://datalab.noirlab.edu/tap/sync',
     table: 'gaia_dr3.gaia_source',
     useIcrs: true,
-  },
-  {
-    name: 'ARI Heidelberg',
-    endpoint: 'https://gaia.ari.uni-heidelberg.de/tap/sync',
-    table: 'gaiadr3.gaia_source',
-    useIcrs: false,
   },
   {
     name: 'ESA Gaia TAP',
@@ -270,86 +264,136 @@ async function querySimbad(ra: number, dec: number, timeoutMs: number): Promise<
   }
 }
 
+interface GaiaAttemptOutcome {
+  ok: boolean
+  reason?: string
+  mirrorName: string
+  queryUrl: string
+  attempt: QueryAttemptLog
+  matches: GaiaMatch[]
+}
+
+async function tryOneGaiaMirror(
+  mirrorIdx: number,
+  ra: number,
+  dec: number,
+  timeoutMs: number,
+): Promise<GaiaAttemptOutcome> {
+  const mirror = GAIA_MIRRORS[mirrorIdx]
+  const { queryUrl } = buildGaiaUrls(ra, dec, mirrorIdx)
+  try {
+    const res = await fetchWithTimeout(queryUrl, timeoutMs)
+    if (!res.ok) {
+      const body = await res.text().catch(() => '')
+      const snip = cleanSnippet(body)
+      const reason = res.status === 429 || res.status === 503 ? `rate_limited_http_${res.status}` : `http_${res.status}`
+      return {
+        ok: false,
+        reason,
+        mirrorName: mirror.name,
+        queryUrl,
+        attempt: { url: queryUrl, httpStatus: res.status, detail: `${mirror.name} HTTP ${res.status}${snip ? `: ${snip}` : ''}` },
+        matches: [],
+      }
+    }
+    const json = (await res.json()) as TapJsonPayload
+    const parsed = parseTapRows(json)
+    const matches: GaiaMatch[] = parsed
+      .map((r) => {
+        const mRa = Number(r.ra)
+        const mDec = Number(r.dec)
+        const gMag = r.phot_g_mean_mag !== null && r.phot_g_mean_mag !== undefined ? Number(r.phot_g_mean_mag) : null
+        const plx = r.parallax !== null && r.parallax !== undefined ? Number(r.parallax) : null
+        const pmra = r.pmra !== null && r.pmra !== undefined ? Number(r.pmra) : null
+        const pmdec = r.pmdec !== null && r.pmdec !== undefined ? Number(r.pmdec) : null
+        return {
+          sourceId: String(r.source_id ?? ''),
+          ra: Number.isFinite(mRa) ? mRa : ra,
+          dec: Number.isFinite(mDec) ? mDec : dec,
+          photGMeanMag: gMag !== null && Number.isFinite(gMag) ? Number(gMag.toFixed(3)) : null,
+          parallax: plx !== null && Number.isFinite(plx) ? Number(plx.toFixed(3)) : null,
+          pmra: pmra !== null && Number.isFinite(pmra) ? Number(pmra.toFixed(3)) : null,
+          pmdec: pmdec !== null && Number.isFinite(pmdec) ? Number(pmdec.toFixed(3)) : null,
+          sepArcsec: Number.isFinite(mRa) && Number.isFinite(mDec) ? haversineArcsec(ra, dec, mRa, mDec) : 0,
+        }
+      })
+      .sort((a, b) => a.sepArcsec - b.sepArcsec)
+
+    return {
+      ok: true,
+      mirrorName: mirror.name,
+      queryUrl,
+      attempt: { url: queryUrl, httpStatus: res.status, detail: `${mirror.name} 200 OK (${matches.length} rows)` },
+      matches,
+    }
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError'
+    return {
+      ok: false,
+      reason: isAbort ? 'timeout' : 'network_error',
+      mirrorName: mirror.name,
+      queryUrl,
+      attempt: { url: queryUrl, httpStatus: null, detail: `${mirror.name} ${isAbort ? `Timeout (${timeoutMs}ms)` : 'Network error'}` },
+      matches: [],
+    }
+  }
+}
+
 async function queryGaia(ra: number, dec: number, timeoutMs: number): Promise<CatalogQueryResult<GaiaMatch>> {
   const nowUtc = new Date().toISOString()
-  const attempts: QueryAttemptLog[] = []
-  let lastReason = 'network_error'
-  let lastUrls = buildGaiaUrls(ra, dec, 0)
 
-  for (let i = 0; i < GAIA_MIRRORS.length; i++) {
-    const mirror = GAIA_MIRRORS[i]
-    const { queryUrl, browserUrl } = buildGaiaUrls(ra, dec, i)
-    lastUrls = { queryUrl, browserUrl }
-    try {
-      const res = await fetchWithTimeout(queryUrl, timeoutMs)
-      if (!res.ok) {
-        const body = await res.text().catch(() => '')
-        const snip = cleanSnippet(body)
-        lastReason = res.status === 429 || res.status === 503 ? `rate_limited_http_${res.status}` : `http_${res.status}`
-        attempts.push({ url: queryUrl, httpStatus: res.status, detail: `${mirror.name} HTTP ${res.status}${snip ? `: ${snip}` : ''}` })
-        continue
-      }
+  // Race NOIRLab + ESA in parallel so total wait never exceeds timeoutMs
+  const outcomes = await new Promise<GaiaAttemptOutcome[]>((resolve) => {
+    const collected: GaiaAttemptOutcome[] = []
+    let settled = false
+    GAIA_MIRRORS.forEach((_, idx) => {
+      void tryOneGaiaMirror(idx, ra, dec, timeoutMs).then((out) => {
+        collected.push(out)
+        if (!settled && out.ok) {
+          settled = true
+          resolve([out])
+        } else if (!settled && collected.length === GAIA_MIRRORS.length) {
+          settled = true
+          resolve(collected)
+        }
+      })
+    })
+  })
 
-      const json = (await res.json()) as TapJsonPayload
-      const parsed = parseTapRows(json)
-      const matches: GaiaMatch[] = parsed
-        .map((r) => {
-          const mRa = Number(r.ra)
-          const mDec = Number(r.dec)
-          const gMag = r.phot_g_mean_mag !== null && r.phot_g_mean_mag !== undefined ? Number(r.phot_g_mean_mag) : null
-          const plx = r.parallax !== null && r.parallax !== undefined ? Number(r.parallax) : null
-          const pmra = r.pmra !== null && r.pmra !== undefined ? Number(r.pmra) : null
-          const pmdec = r.pmdec !== null && r.pmdec !== undefined ? Number(r.pmdec) : null
-          return {
-            sourceId: String(r.source_id ?? ''),
-            ra: Number.isFinite(mRa) ? mRa : ra,
-            dec: Number.isFinite(mDec) ? mDec : dec,
-            photGMeanMag: gMag !== null && Number.isFinite(gMag) ? Number(gMag.toFixed(3)) : null,
-            parallax: plx !== null && Number.isFinite(plx) ? Number(plx.toFixed(3)) : null,
-            pmra: pmra !== null && Number.isFinite(pmra) ? Number(pmra.toFixed(3)) : null,
-            pmdec: pmdec !== null && Number.isFinite(pmdec) ? Number(pmdec.toFixed(3)) : null,
-            sepArcsec: Number.isFinite(mRa) && Number.isFinite(mDec) ? haversineArcsec(ra, dec, mRa, mDec) : 0,
-          }
-        })
-        .sort((a, b) => a.sepArcsec - b.sepArcsec)
-
-      attempts.push({ url: queryUrl, httpStatus: res.status, detail: `${mirror.name} 200 OK (${matches.length} rows)` })
-      return {
-        catalog: 'Gaia DR3',
-        status: matches.length > 0 ? 'match' : 'no_match',
-        radiusArcsec: STAR_RADIUS_ARCSEC,
-        queryUrl,
-        browserUrl,
-        queriedAtUtc: nowUtc,
-        matchCount: matches.length,
-        matches,
-        rawSummary:
-          matches.length > 0
-            ? matches
-                .map((m) => `Gaia DR3 ${m.sourceId}${m.photGMeanMag !== null ? ` (G=${m.photGMeanMag.toFixed(2)})` : ''} (${m.sepArcsec}")`)
-                .join('; ')
-            : `0 rows within 3.0" (${mirror.name})`,
-        attempts,
-      }
-    } catch (err) {
-      const isAbort = err instanceof Error && err.name === 'AbortError'
-      lastReason = isAbort ? 'timeout' : 'network_error'
-      attempts.push({ url: queryUrl, httpStatus: null, detail: `${mirror.name} ${isAbort ? `Timeout (${timeoutMs}ms)` : 'Network error'}` })
+  const winner = outcomes.find((o) => o.ok)
+  if (winner) {
+    return {
+      catalog: 'Gaia DR3',
+      status: winner.matches.length > 0 ? 'match' : 'no_match',
+      radiusArcsec: STAR_RADIUS_ARCSEC,
+      queryUrl: winner.queryUrl,
+      browserUrl: winner.queryUrl,
+      queriedAtUtc: nowUtc,
+      matchCount: winner.matches.length,
+      matches: winner.matches,
+      rawSummary:
+        winner.matches.length > 0
+          ? winner.matches
+              .map((m) => `Gaia DR3 ${m.sourceId}${m.photGMeanMag !== null ? ` (G=${m.photGMeanMag.toFixed(2)})` : ''} (${m.sepArcsec}")`)
+              .join('; ')
+          : `0 rows within 3.0" (${winner.mirrorName})`,
+      attempts: outcomes.map((o) => o.attempt),
     }
   }
 
+  const fallbackUrl = buildGaiaUrls(ra, dec, 0).queryUrl
   return {
     catalog: 'Gaia DR3',
     status: 'not_run',
-    reason: lastReason,
+    reason: outcomes[0]?.reason || 'network_error',
     radiusArcsec: STAR_RADIUS_ARCSEC,
-    queryUrl: lastUrls.queryUrl,
-    browserUrl: lastUrls.browserUrl,
+    queryUrl: fallbackUrl,
+    browserUrl: fallbackUrl,
     queriedAtUtc: nowUtc,
     matchCount: 0,
     matches: [],
-    rawSummary: attempts.map((a) => a.detail).join(' | '),
-    attempts,
+    rawSummary: outcomes.map((o) => o.attempt.detail).join(' | '),
+    attempts: outcomes.map((o) => o.attempt),
   }
 }
 
