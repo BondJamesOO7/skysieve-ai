@@ -1,4 +1,4 @@
-import { runBatchCrossMatch } from './_lib/crossmatch.js'
+import { makeNotApplicableCrossMatch, runBatchCrossMatch } from './_lib/crossmatch.js'
 import { evaluateSkepticRules } from './_lib/skeptic.js'
 import type {
   LightCurvePoint,
@@ -42,6 +42,9 @@ interface ALeRCEDetectionRow {
   ra?: number
   dec?: number
   isdiffpos?: number
+  ssdistnr?: number | null
+  ssmagnr?: number | null
+  ssnamenr?: string | null
 }
 
 function parseRaDegrees(raw: unknown): number {
@@ -91,7 +94,7 @@ async function fetchJsonTimeout<T>(url: string, timeoutMs = 3000): Promise<T | n
   try {
     const res = await fetch(url, {
       signal: controller.signal,
-      headers: { 'User-Agent': 'SkySieve-AI/0.2' },
+      headers: { 'User-Agent': 'SkySieve-AI/0.3' },
     })
     if (!res.ok) return null
     return (await res.json()) as T
@@ -112,7 +115,7 @@ async function fetchScoutEphemeris(tdes: string): Promise<ScoutEphFetchResult> {
   try {
     const res = await fetch(url, {
       signal: controller.signal,
-      headers: { 'User-Agent': 'SkySieve-AI/0.2' },
+      headers: { 'User-Agent': 'SkySieve-AI/0.3' },
     })
     if (!res.ok) {
       return { median: null, statusNote: `Mode E HTTP ${res.status}` }
@@ -168,7 +171,7 @@ async function fetchAlerceDetections(oid: string): Promise<ALeRCEDetectionRow[] 
   if (cached && cached.expiresAt > Date.now()) return cached.data
 
   const url = `https://api.alerce.online/ztf/v1/objects/${encodeURIComponent(oid)}/detections`
-  const json = await fetchJsonTimeout<unknown>(url, 2600)
+  const json = await fetchJsonTimeout<unknown>(url, 2800)
   if (!Array.isArray(json)) {
     alerceDetectionsCache.set(oid, { expiresAt: Date.now() + 2 * 60 * 1000, data: null })
     return null
@@ -240,9 +243,10 @@ async function fetchNasaNeoScout(limit = 5): Promise<Omit<SkyCandidate, 'crossMa
 
   return mapWithConcurrency(rows, 3, async (row, idx) => {
     const name = String(row.objectName || 'NEOCP-UNKNOWN')
-    const ephRes = idx < 3
-      ? await fetchScoutEphemeris(name)
-      : { median: null, statusNote: 'Mode E skipped in batch (top 3 prioritized)' }
+    const ephRes =
+      idx < 3
+        ? await fetchScoutEphemeris(name)
+        : { median: null, statusNote: 'Mode E skipped in batch (top 3 prioritized)' }
     const eph = ephRes.median
 
     const ra = eph ? eph.ra : parseRaDegrees(row.ra)
@@ -269,7 +273,7 @@ async function fetchNasaNeoScout(limit = 5): Promise<Omit<SkyCandidate, 'crossMa
         paDeg: eph.pa,
         dRaArcsecMin: eph.dra,
         dDecArcsecMin: eph.ddec,
-        note: `JPL Scout Mode E median velocity: dRA=${eph.dra}"/min (includes cos(Dec)), dDec=${eph.ddec}"/min, PA=${eph.pa ?? 'n/a'}°`,
+        note: `Linear extrapolation from JPL Scout Mode E instantaneous velocity: dRA=${eph.dra}"/min (includes cos(Dec)), dDec=${eph.ddec}"/min, PA=${eph.pa ?? 'n/a'}°`,
       }
     } else if (summaryRate !== null) {
       motion = {
@@ -303,7 +307,7 @@ async function fetchNasaNeoScout(limit = 5): Promise<Omit<SkyCandidate, 'crossMa
       apparentMagnitudeBand: vmag !== null ? 'V' : null,
       absoluteMagnitudeH: absH !== null ? Number(absH.toFixed(2)) : null,
       detections: nObs,
-      lastSeenUtc: row.lastRun ? `${row.lastRun} UTC` : 'Live NEOCP feed',
+      lastSeenUtc: row.lastRun ? `${row.lastRun} UTC` : new Date().toISOString().slice(0, 19) + ' UTC',
       scoutMetrics: {
         arcHours,
         rmsNArcsec,
@@ -356,10 +360,11 @@ async function fetchZtfAlerts(limit = 7): Promise<Omit<SkyCandidate, 'crossMatch
     const rfClass = item.classrf ? String(item.classrf).toUpperCase() : null
     const rfProb = typeof item.pclassrf === 'number' ? Number(item.pclassrf.toFixed(3)) : null
     const mjd = typeof item.lastmjd === 'number' ? item.lastmjd : null
-    const isoDate =
+    const isoTimestamp =
       mjd !== null
-        ? new Date((mjd - 40587) * 86400 * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC'
-        : 'Unknown epoch'
+        ? new Date((mjd - 40587) * 86400 * 1000).toISOString().slice(0, 19) + 'Z'
+        : new Date().toISOString()
+    const isoDate = isoTimestamp.replace('T', ' ').slice(0, 16) + ' UTC'
 
     const detRows = await fetchAlerceDetections(oid)
     const detectionsFetched = detRows !== null
@@ -377,6 +382,7 @@ async function fetchZtfAlerts(limit = 7): Promise<Omit<SkyCandidate, 'crossMatch
       isdiffpos: typeof d.isdiffpos === 'number' ? d.isdiffpos : null,
     }))
 
+    const latestRow = (detRows ?? []).sort((a, b) => (b.mjd ?? 0) - (a.mjd ?? 0))[0]
     const latestPt = lightCurve[lightCurve.length - 1] ?? null
     const rbValues = (detRows ?? []).map((d) => d.rb).filter((v): v is number => typeof v === 'number')
     const drbValues = (detRows ?? []).map((d) => d.drb).filter((v): v is number => typeof v === 'number')
@@ -386,6 +392,13 @@ async function fetchZtfAlerts(limit = 7): Promise<Omit<SkyCandidate, 'crossMatch
         ? Number((diffFlags.filter((v) => v === 1).length / diffFlags.length).toFixed(3))
         : null
     const scatter = detRows ? computeScatterArcsec(detRows) : null
+
+    const rawSsDist = toFiniteNumber(latestRow?.ssdistnr)
+    const ssDistArcsec = rawSsDist !== null && rawSsDist >= 0 ? Number(rawSsDist.toFixed(2)) : null
+    const ssName =
+      latestRow?.ssnamenr && latestRow.ssnamenr !== 'null' ? String(latestRow.ssnamenr).trim() : null
+    const rawSsMag = toFiniteNumber(latestRow?.ssmagnr)
+    const ssMag = rawSsMag !== null && rawSsMag > 0 && rawSsMag < 40 ? Number(rawSsMag.toFixed(2)) : null
 
     const motion: MotionTelemetry = {
       available: true,
@@ -420,6 +433,9 @@ async function fetchZtfAlerts(limit = 7): Promise<Omit<SkyCandidate, 'crossMatch
         positiveDiffFraction: posDiffFraction,
         astrometricScatterArcsec: scatter,
         detectionsFetched,
+        ssDistArcsec,
+        ssName,
+        ssMag,
       },
       lightCurve,
       motion,
@@ -442,20 +458,30 @@ export default async function handler(req: any, res: any) {
       mode === 'nasa' ? Promise.resolve([]) : fetchZtfAlerts(7),
     ])
 
-    const rawCombined = [...nasaRaw, ...ztfRaw]
-
-    const crossMatchMap = await runBatchCrossMatch(
-      rawCombined.map((c) => ({ id: c.id, ra: c.ra, dec: c.dec })),
-      { maxBudgetMs: 6500, concurrency: 3, spacingMs: 60 },
+    // Only run stationary star + SkyBoT batch cross-match on ZTF stationary alerts
+    const ztfCrossMatchMap = await runBatchCrossMatch(
+      ztfRaw.map((c) => ({
+        id: c.id,
+        ra: c.ra,
+        dec: c.dec,
+        epochIso: c.lastSeenUtc.replace(' UTC', ':00Z').replace(' ', 'T'),
+      })),
+      { maxBudgetMs: 8000, concurrency: 2, spacingMs: 80 },
     )
 
+    const rawCombined = [...nasaRaw, ...ztfRaw]
     const candidates: SkyCandidate[] = rawCombined
       .map((item) => {
-        const crossMatch = crossMatchMap.get(item.id)!
+        const crossMatch =
+          item.archive === 'NASA JPL Scout'
+            ? makeNotApplicableCrossMatch(item.ra, item.dec, new Date().toISOString())
+            : ztfCrossMatchMap.get(item.id)!
         const skeptic = evaluateSkepticRules({
           id: item.id,
           archive: item.archive,
           detections: item.detections,
+          apparentMagnitude: item.apparentMagnitude,
+          apparentMagnitudeBand: item.apparentMagnitudeBand,
           scoutMetrics: item.scoutMetrics,
           ztfMetrics: item.ztfMetrics,
           crossMatch,
@@ -469,11 +495,22 @@ export default async function handler(req: any, res: any) {
       })
       .sort((a, b) => b.skeptic.heuristicScore - a.skeptic.heuristicScore)
 
-    const noCrossMatchCount = candidates.filter(
-      (c) => c.crossMatch.simbad.status === 'no_match' && c.crossMatch.gaia.status === 'no_match',
+    const ztfCandidates = candidates.filter((c) => c.archive === 'ZTF / ALeRCE')
+    const crossMatchRanCount = ztfCandidates.filter(
+      (c) =>
+        c.crossMatch.simbad.status === 'match' ||
+        c.crossMatch.simbad.status === 'no_match' ||
+        c.crossMatch.gaia.status === 'match' ||
+        c.crossMatch.gaia.status === 'no_match' ||
+        c.crossMatch.skybot.status === 'match' ||
+        c.crossMatch.skybot.status === 'no_match',
     ).length
-    const crossMatchIncompleteCount = candidates.filter(
-      (c) => c.crossMatch.simbad.status === 'not_run' || c.crossMatch.gaia.status === 'not_run',
+    const crossMatchUnavailableCount = ztfCandidates.length - crossMatchRanCount
+    const noCatalogMatchZtfCount = ztfCandidates.filter(
+      (c) =>
+        c.crossMatch.simbad.status === 'no_match' &&
+        c.crossMatch.gaia.status === 'no_match' &&
+        c.crossMatch.skybot.status !== 'match',
     ).length
 
     const payload: ScanResponse = {
@@ -481,15 +518,17 @@ export default async function handler(req: any, res: any) {
       scannedAt: new Date().toISOString(),
       archivesQueried: [
         'NASA JPL CNEOS Scout API (Mode S + Mode E)',
-        'ZTF / ALeRCE v1 API (/objects + /detections)',
-        'SIMBAD TAP / Harvard CfA (3.0" cone)',
-        'Gaia DR3 TAP (ESA/ARI mirrors, 3.0" cone)',
+        'ZTF / ALeRCE v1 API (/objects + /detections incl. ssdistnr)',
+        'SIMBAD (IDIA TAP / Harvard CfA, 3.0" cone — ZTF only)',
+        'Gaia DR3 TAP (ESA / ARI, 3.0" cone — ZTF only)',
+        'IMCCE SkyBoT (30.0" SSO cone — ZTF only)',
       ],
       batchStats: {
         objectsScanned: candidates.length,
         highPriorityHeuristic: candidates.filter((c) => c.skeptic.priority === 'HIGH').length,
-        noCrossMatchCount,
-        crossMatchIncompleteCount,
+        noCatalogMatchZtfCount,
+        crossMatchRanCount,
+        crossMatchUnavailableCount,
         measuredTokensInSweep: 0,
         measuredCostInSweepUsd: 0,
       },
