@@ -136,19 +136,19 @@ async function buildSeedCohort(perClass: number): Promise<BenchmarkSeedItem[]> {
   const [btsCsv, agnJson, cvJson, bogusJson, astJson] = await Promise.all([
     fetchTextTimeout('https://sites.astro.caltech.edu/ztf/bts/explorer.php?format=csv', 5000),
     fetchJsonTimeout<{ items?: ALeRCEObjectRow[] }>(
-      `https://api.alerce.online/ztf/v1/objects/?classifier=lc_classifier&class=AGN&ndet=20&page=1&page_size=${target}`,
+      `https://api.alerce.online/ztf/v1/objects/?classifier=lc_classifier&class=AGN&ndet=20&firstmjd=59945&page=1&page_size=${target}`,
       4500,
     ),
     fetchJsonTimeout<{ items?: ALeRCEObjectRow[] }>(
-      `https://api.alerce.online/ztf/v1/objects/?classifier=lc_classifier&class=CV%2FNova&ndet=20&page=1&page_size=${target}`,
+      `https://api.alerce.online/ztf/v1/objects/?classifier=lc_classifier&class=CV%2FNova&ndet=20&firstmjd=59945&page=1&page_size=${target}`,
       4500,
     ),
     fetchJsonTimeout<{ items?: ALeRCEObjectRow[] }>(
-      `https://api.alerce.online/ztf/v1/objects/?classifier=stamp_classifier&class=bogus&page=1&page_size=${target}`,
+      `https://api.alerce.online/ztf/v1/objects/?classifier=stamp_classifier&class=bogus&firstmjd=59945&page=1&page_size=${target}`,
       4500,
     ),
     fetchJsonTimeout<{ items?: ALeRCEObjectRow[] }>(
-      `https://api.alerce.online/ztf/v1/objects/?classifier=stamp_classifier&class=asteroid&page=1&page_size=${target}`,
+      `https://api.alerce.online/ztf/v1/objects/?classifier=stamp_classifier&class=asteroid&firstmjd=59945&page=1&page_size=${target}`,
       4500,
     ),
   ])
@@ -310,7 +310,6 @@ function buildVariantCandidate(
   const ssoRule = skeptic.rules.find((r) => r.id === 'solar_system_match')
   const magRule = skeptic.rules.find((r) => r.id === 'magnitude_plausibility')
 
-  // Rule-based transient survival decision (does not require multi-epoch lc_classifier at t0)
   const triagedAsTransientCandidate =
     rbRule?.status === 'PASS' &&
     catRule?.status !== 'FLAG' &&
@@ -380,7 +379,7 @@ export default async function handler(req: any, res: any) {
     const valid = detPayloads.filter((x): x is NonNullable<typeof x> => x !== null)
     const crossMatchMap = await runBatchCrossMatch(
       valid.map((v) => ({ id: v.seed.oid, ra: v.firstRa, dec: v.firstDec, epochIso: v.firstEpochIso })),
-      { maxBudgetMs: 4500, concurrency: 2, spacingMs: 40, timeoutMs: 4300 },
+      { maxBudgetMs: 3800, concurrency: 2, spacingMs: 40, timeoutMs: 3200 },
     )
 
     const evaluated: BacktestEvaluatedObject[] = valid.map((v) => {
