@@ -14,6 +14,7 @@ export interface SkepticInput {
   detections: number
   apparentMagnitude: number | null
   apparentMagnitudeBand: string | null
+  excludeSimbadSnFromRejection?: boolean
   scoutMetrics: {
     arcHours: number | null
     rmsNArcsec: number | null
@@ -58,11 +59,15 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
         : input.evidence.detectionsApiUrl || input.evidence.explorerUrl,
   })
 
-  // Rule 2: ALeRCE Real/Bogus score
+  // Rule 2: ALeRCE Real/Bogus score (fall back to RB if DRB is null or pre-2019 sentinel 0.00)
+  let effectiveRb: number | null = null
   if (input.archive === 'ZTF / ALeRCE') {
-    const rbVal = input.ztfMetrics?.medianDrb ?? input.ztfMetrics?.medianRb ?? null
-    const scoreKind = input.ztfMetrics?.medianDrb !== null && input.ztfMetrics?.medianDrb !== undefined ? 'DRB' : 'RB'
-    if (!input.ztfMetrics?.detectionsFetched || rbVal === null) {
+    const drbVal = input.ztfMetrics?.medianDrb
+    const rbRaw = input.ztfMetrics?.medianRb
+    const useDrb = drbVal !== null && drbVal !== undefined && (drbVal > 0 || rbRaw === null || rbRaw === undefined)
+    effectiveRb = useDrb ? drbVal! : (rbRaw ?? null)
+    const scoreKind = useDrb ? 'DRB' : 'RB'
+    if (!input.ztfMetrics?.detectionsFetched || effectiveRb === null) {
       rules.push({
         id: 'real_bogus_score',
         label: 'ALeRCE Real/Bogus Score',
@@ -73,16 +78,16 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
         evidenceUrl: input.evidence.detectionsApiUrl || input.evidence.explorerUrl,
       })
     } else {
-      const rbPassed = rbVal >= 0.5
+      const rbPassed = effectiveRb >= 0.5
       rules.push({
         id: 'real_bogus_score',
         label: 'ALeRCE Real/Bogus Score',
         status: rbPassed ? 'PASS' : 'FLAG',
-        value: `median ${scoreKind} = ${rbVal.toFixed(3)}`,
+        value: `median ${scoreKind} = ${effectiveRb.toFixed(3)}`,
         threshold: '>= 0.500',
         detail: rbPassed
-          ? `Median ALeRCE ${scoreKind} score (${rbVal.toFixed(3)}) meets >= 0.500 real-transient threshold.`
-          : `Low median ${scoreKind} score (${rbVal.toFixed(3)} < 0.500); higher artifact likelihood.`,
+          ? `Median ALeRCE ${scoreKind} score (${effectiveRb.toFixed(3)}) meets >= 0.500 real-transient threshold.`
+          : `Low median ${scoreKind} score (${effectiveRb.toFixed(3)} < 0.500); higher artifact likelihood.`,
         evidenceUrl: input.evidence.detectionsApiUrl || input.evidence.explorerUrl,
       })
     }
@@ -159,8 +164,14 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
     }
   }
 
-  // Rule 4: Stationary catalog coincidence (N/A for Scout fast movers)
+  // Rule 4: Stationary catalog coincidence
   const { simbad, gaia, skybot } = input.crossMatch
+  const simbadOnlyPostDiscoverySn =
+    Boolean(input.excludeSimbadSnFromRejection) &&
+    simbad.status === 'match' &&
+    simbad.matches.length > 0 &&
+    simbad.matches.every((m) => /^SN/i.test(m.otype))
+
   if (input.archive === 'NASA JPL Scout' || simbad.status === 'not_applicable' || gaia.status === 'not_applicable') {
     rules.push({
       id: 'catalog_coincidence',
@@ -170,6 +181,16 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
       threshold: 'Stationary transients only',
       detail: 'Not applicable: moving Solar System tracklets do not match stationary background star catalogs.',
       evidenceUrl: input.evidence.explorerUrl,
+    })
+  } else if (simbadOnlyPostDiscoverySn && gaia.status !== 'match') {
+    rules.push({
+      id: 'catalog_coincidence',
+      label: 'Stationary Star Check (SIMBAD & Gaia DR3)',
+      status: 'PASS',
+      value: `Post-discovery [${simbad.matches[0].otype}] ignored for t0`,
+      threshold: '0 pre-existing stars/AGN in 3.0"',
+      detail: `SIMBAD entry (${simbad.matches[0].mainId}) is the SN itself cataloged after discovery; excluded from t0 archival rejection.`,
+      evidenceUrl: simbad.browserUrl,
     })
   } else if (simbad.status === 'not_run' || gaia.status === 'not_run') {
     const notRunNames = [
@@ -187,9 +208,11 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
       detail: `Catalog cone search incomplete (${notRunNames}).`,
       evidenceUrl: simbad.status === 'not_run' ? simbad.queryUrl : gaia.queryUrl,
     })
-  } else if (simbad.status === 'match' || gaia.status === 'match') {
+  } else if ((simbad.status === 'match' && !simbadOnlyPostDiscoverySn) || gaia.status === 'match') {
     const found: string[] = []
-    if (simbad.matches[0]) found.push(`SIMBAD: ${simbad.matches[0].mainId} [${simbad.matches[0].otype}] (${simbad.matches[0].sepArcsec}")`)
+    if (simbad.matches[0] && !simbadOnlyPostDiscoverySn) {
+      found.push(`SIMBAD: ${simbad.matches[0].mainId} [${simbad.matches[0].otype}] (${simbad.matches[0].sepArcsec}")`)
+    }
     if (gaia.matches[0]) found.push(`Gaia DR3 ${gaia.matches[0].sourceId} (${gaia.matches[0].sepArcsec}")`)
     rules.push({
       id: 'catalog_coincidence',
@@ -212,7 +235,7 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
     })
   }
 
-  // Rule 5: Known Solar System object check (ALeRCE MPC ssdistnr + SkyBoT 30")
+  // Rule 5: Known Solar System object check
   if (input.archive === 'NASA JPL Scout') {
     rules.push({
       id: 'solar_system_match',
@@ -287,7 +310,7 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
       status: 'FLAG',
       value: `${bandLabel}=${mag.toFixed(1)} with ${input.detections} obs`,
       threshold: `<= ${DEFAULT_LIMITING_MAG} mag (implausible > 22 with >=10 obs)`,
-      detail: `Predicted current V=${mag.toFixed(1)} is too faint for typical follow-up and implausible to sustain across ${input.detections} obs (likely faded since discovery or extreme ephemeris extrapolation).`,
+      detail: `Predicted current V=${mag.toFixed(1)} is too faint for typical follow-up and implausible to sustain across ${input.detections} obs.`,
       evidenceUrl: input.evidence.apiEphemerisUrl || input.evidence.apiSummaryUrl,
     })
   } else if (mag > DEFAULT_LIMITING_MAG) {
@@ -328,17 +351,17 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
     heuristicScore = Math.max(0, Math.min(100, Math.round(0.65 * neo + 0.20 * pha + detBonus + magAdj)))
     heuristicFormula = `clamp(0..100, round(0.65*neo(${neo}) + 0.20*pha(${pha}) + det(${detBonus}) + magAdj(${magAdj})))`
   } else {
-    const rb = input.ztfMetrics?.medianDrb ?? input.ztfMetrics?.medianRb ?? 0.5
+    const rb = effectiveRb ?? 0.5
     const rfProb = input.ztfMetrics?.rfProb ?? 0.5
     const noveltyTerm = Math.round((1 - rfProb) * 30)
     const rbTerm = Math.round(rb * 30)
     const detTerm = Math.min(15, input.detections * 2)
-    const catAdj =
-      simbad.status === 'match' || gaia.status === 'match' || skybot.status === 'match'
-        ? -14
-        : simbad.status === 'no_match' && gaia.status === 'no_match'
-          ? 10
-          : 0
+    const catMatchReject = (simbad.status === 'match' && !simbadOnlyPostDiscoverySn) || gaia.status === 'match' || skybot.status === 'match'
+    const catAdj = catMatchReject
+      ? -14
+      : (simbad.status === 'no_match' || simbadOnlyPostDiscoverySn) && gaia.status === 'no_match'
+        ? 10
+        : 0
     heuristicScore = Math.max(0, Math.min(100, 10 + noveltyTerm + rbTerm + detTerm + catAdj + magAdj))
     heuristicFormula = `clamp(0..100, 10 + (1-rf(${rfProb.toFixed(2)}))*30 + rb(${rb.toFixed(2)})*30 + min(15,ndet*2)(${detTerm}) + cat(${catAdj}) + magAdj(${magAdj}))`
   }
