@@ -707,7 +707,7 @@ export default function App() {
   }
 
   const handleUsageLogged = (resp: ExplainResponse) => {
-    if (resp.llmStatus !== 'completed') return
+    if (resp.llmStatus !== 'completed' || resp.cached) return
     explainedObjectIdsRef.current.add(resp.candidateId)
     setTokenStats((prev) => {
       const nextCost = prev.measuredCostUsd + resp.usage.measuredCostUsd
@@ -1001,13 +1001,13 @@ export default function App() {
 
           <div style={{ borderRadius: 16, border: '1px solid rgba(192, 132, 252, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <Cpu size={14} color="#c084fc" /> <span>Measured Cost / 1k Explained</span>
+              <Cpu size={14} color="#c084fc" /> <span>Est. Cost / 1k Explained (Paid Rates)</span>
             </div>
             <div style={{ marginTop: 8, fontSize: 24, fontWeight: 800, color: '#c084fc' }}>
               {tokenStats.avgCostPer1kExplainedUsd !== null ? `$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)}` : 'No LLM calls'}
             </div>
             <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2 }}>
-              Sample size n = {tokenStats.objectsExplained} (sweep = $0/object)
+              Sample n = {tokenStats.objectsExplained} ($0.00 actual on free tier)
             </div>
           </div>
         </section>
@@ -1029,14 +1029,14 @@ export default function App() {
           </div>
           <p style={{ margin: '6px 0 0', fontSize: 13, color: '#cbd5e1' }}>
             Deterministic sweep (Scout, ALeRCE, Cross-Match, SkyBoT, Orbit Linker, Skeptic rules) costs <strong>$0.00 in LLM tokens per scanned object</strong>.
-            LLM tokens are billed only per explained object ({tokenStats.lastModel ? `model: ${tokenStats.lastModel}` : 'awaiting first call'}).
+            LLM tokens are used only per explained object ({tokenStats.lastModel ? `model: ${tokenStats.lastModel}` : 'awaiting first call'}), with costs estimated at paid rates ($0.00 actual spend on Google AI Studio free tier).
           </p>
 
           <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid rgba(148,163,184,0.16)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
             <div>
               <div style={{ fontSize: 11, color: '#94a3b8' }}>Session Measured LLM Usage (n = {tokenStats.objectsExplained})</div>
               <div style={{ marginTop: 2, fontSize: 18, fontWeight: 800, color: '#34d399' }}>
-                {tokenStats.totalTokens.toLocaleString()} tokens · ${tokenStats.measuredCostUsd.toFixed(6)}
+                {tokenStats.totalTokens.toLocaleString()} tokens · ${tokenStats.measuredCostUsd.toFixed(6)} est.
               </div>
               <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
                 {tokenStats.promptTokens} in / {tokenStats.completionTokens} out · {tokenStats.pricingBasis ?? 'not yet measured'}
@@ -1046,7 +1046,7 @@ export default function App() {
               <div style={{ fontSize: 11, color: '#94a3b8' }}>Large-Scale Dollar Projection</div>
               <div style={{ marginTop: 2, fontSize: 15, fontWeight: 800, color: '#fcd34d' }}>
                 {tokenStats.objectsExplained >= 100 && tokenStats.avgCostPer1kExplainedUsd !== null
-                  ? `~$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)} per 1k explained`
+                  ? `~$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)} per 1k explained (est. paid rates)`
                   : `Disabled until n >= 100 explanations (current n = ${tokenStats.objectsExplained})`}
               </div>
               <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
@@ -1056,7 +1056,7 @@ export default function App() {
             <div>
               <div style={{ fontSize: 11, color: '#94a3b8' }}>Per-Scanned vs Per-Explained Cost</div>
               <div style={{ marginTop: 3, fontSize: 12, fontWeight: 600, color: '#e2e8f0' }}>
-                Scanned: $0.000/1k · Explained: {tokenStats.avgCostPer1kExplainedUsd !== null ? `$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)}/1k` : 'n/a'}
+                Scanned: $0.000/1k · Explained: {tokenStats.avgCostPer1kExplainedUsd !== null ? `$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)}/1k (est. paid)` : 'n/a'}
               </div>
             </div>
           </div>
@@ -1245,7 +1245,7 @@ export default function App() {
               <strong style={{ color: '#e2e8f0' }}>Catalog &amp; Ephemeris Scope:</strong> SIMBAD &amp; Gaia DR3 (3″) + SkyBoT (30″) run only on stationary ZTF alerts and are marked <code style={{ color: '#7dd3fc' }}>N/A</code> for moving Scout NEOCP tracklets. The +12h Scout position is a <strong>linear extrapolation</strong> from Mode E instantaneous rates without +12h covariance propagation.
             </li>
             <li>
-              <strong style={{ color: '#e2e8f0' }}>Cost Telemetry Policy:</strong> Dollar projections are disabled until at least <strong>n = 100</strong> measured LLM explanations are logged.
+              <strong style={{ color: '#e2e8f0' }}>Benchmark &amp; Cost Telemetry Policy:</strong> Dollar figures are estimated at paid Flash rates ($0.00 actual spend on free tier); projections are disabled until at least <strong>n = 100</strong> measured LLM explanations are logged. Optional Vision Stamp Experiment evaluates real vs. artifact cutouts directly from ALeRCE PNG stamps.
             </li>
           </ul>
         </section>
