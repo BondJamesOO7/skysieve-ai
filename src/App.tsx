@@ -29,13 +29,6 @@ import {
   type VisibilityReport,
 } from './lib/astronomy'
 
-const GRANT_TIERS = [
-  { usd: 500, plan: 'ZTF + Scout Polling & Rules' },
-  { usd: 1500, plan: 'Batch TAP Cross-Match + LLM Explainer' },
-  { usd: 5000, plan: 'Continuous Stream Triage (Projected)' },
-  { usd: 25000, plan: 'Archival Re-Mining (Projected)' },
-] as const
-
 const CONSTELLATIONS: Array<{ name: string; stars: Array<[number, number]> }> = [
   { name: 'Orion', stars: [[88.8, 7.4], [81.3, 6.3], [84.0, -1.2], [85.2, -1.9], [86.9, -2.0], [86.9, -9.7], [78.6, -8.2]] },
   { name: 'Ursa Major', stars: [[165.9, 61.8], [165.5, 56.4], [178.5, 53.7], [183.9, 57.0], [193.5, 55.9], [200.9, 54.9], [206.9, 49.3]] },
@@ -273,7 +266,6 @@ function SkyDomeCanvas({
         ctx.fillText(con.name, first.x + 5, first.y - 4)
       }
 
-      // Live rotating RA radar sweep line on the celestial dome
       const elapsed = (now - start) / 1000
       const sweepRa = (elapsed * 26) % 360
       ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)'
@@ -479,7 +471,7 @@ function SkyDomeCanvas({
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#38bdf8' }}>
           <span style={{ width: 8, height: 8, borderRadius: 99, background: '#38bdf8', display: 'inline-block' }} /> ZTF / ALeRCE
         </span>
-        <span style={{ color: 'rgba(52, 211, 153, 0.85)' }}>┄ +12h Measured Motion</span>
+        <span style={{ color: 'rgba(52, 211, 153, 0.85)' }}>┄ +12h Linear Extrapolation</span>
         <span style={{ color: 'rgba(251, 191, 36, 0.7)' }}>--- Ecliptic</span>
       </div>
 
@@ -623,7 +615,6 @@ export default function App() {
   const [loading, setLoading] = useState(true)
   const [mode, setMode] = useState<'all' | 'nasa' | 'ztf'>('all')
   const [onlyNoCatalogMatch, setOnlyNoCatalogMatch] = useState(false)
-  const [grantUsd, setGrantUsd] = useState<number>(1500)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [copiedCoordId, setCopiedCoordId] = useState<string | null>(null)
   const [sonarEnabled, setSonarEnabled] = useState(false)
@@ -636,7 +627,10 @@ export default function App() {
     totalTokens: 0,
     measuredCostUsd: 0,
     objectsExplained: 0,
-    avgCostPer1kObjectsUsd: null,
+    avgCostPer1kExplainedUsd: null,
+    lastProvider: null,
+    lastModel: null,
+    pricingBasis: null,
   })
   const explainedObjectIdsRef = useRef<Set<string>>(new Set())
   const audioCtxRef = useRef<AudioContext | null>(null)
@@ -682,17 +676,29 @@ export default function App() {
     setData((prev) => {
       if (!prev) return prev
       const candidates = prev.candidates.map((c) => (c.id === updated.id ? updated : c))
+      const ztfCandidates = candidates.filter((c) => c.archive === 'ZTF / ALeRCE')
+      const crossMatchRanCount = ztfCandidates.filter(
+        (c) =>
+          c.crossMatch.simbad.status === 'match' ||
+          c.crossMatch.simbad.status === 'no_match' ||
+          c.crossMatch.gaia.status === 'match' ||
+          c.crossMatch.gaia.status === 'no_match' ||
+          c.crossMatch.skybot.status === 'match' ||
+          c.crossMatch.skybot.status === 'no_match',
+      ).length
       return {
         ...prev,
         batchStats: {
           ...prev.batchStats,
           highPriorityHeuristic: candidates.filter((c) => c.skeptic.priority === 'HIGH').length,
-          noCrossMatchCount: candidates.filter(
-            (c) => c.crossMatch.simbad.status === 'no_match' && c.crossMatch.gaia.status === 'no_match',
+          noCatalogMatchZtfCount: ztfCandidates.filter(
+            (c) =>
+              c.crossMatch.simbad.status === 'no_match' &&
+              c.crossMatch.gaia.status === 'no_match' &&
+              c.crossMatch.skybot.status !== 'match',
           ).length,
-          crossMatchIncompleteCount: candidates.filter(
-            (c) => c.crossMatch.simbad.status === 'not_run' || c.crossMatch.gaia.status === 'not_run',
-          ).length,
+          crossMatchRanCount,
+          crossMatchUnavailableCount: ztfCandidates.length - crossMatchRanCount,
         },
         candidates,
       }
@@ -712,7 +718,10 @@ export default function App() {
         totalTokens: prev.totalTokens + resp.usage.totalTokens,
         measuredCostUsd: nextCost,
         objectsExplained: objCount,
-        avgCostPer1kObjectsUsd: objCount > 0 ? Number(((nextCost / objCount) * 1000).toFixed(4)) : null,
+        avgCostPer1kExplainedUsd: objCount > 0 ? Number(((nextCost / objCount) * 1000).toFixed(4)) : null,
+        lastProvider: resp.provider ?? prev.lastProvider,
+        lastModel: resp.model ?? prev.lastModel,
+        pricingBasis: resp.usage.pricingBasis ?? prev.pricingBasis,
       }
     })
   }
@@ -761,7 +770,12 @@ export default function App() {
 
   const candidates = (data?.candidates ?? []).filter((c) => {
     if (onlyNoCatalogMatch) {
-      return c.crossMatch.simbad.status === 'no_match' && c.crossMatch.gaia.status === 'no_match'
+      return (
+        c.archive === 'ZTF / ALeRCE' &&
+        c.crossMatch.simbad.status === 'no_match' &&
+        c.crossMatch.gaia.status === 'no_match' &&
+        c.crossMatch.skybot.status !== 'match'
+      )
     }
     return true
   })
@@ -784,9 +798,8 @@ export default function App() {
     URL.revokeObjectURL(url)
   }
 
-  const projectedAssumedCostPer1k = tokenStats.avgCostPer1kObjectsUsd ?? 0.14
-  const projectedObjects = Math.round((grantUsd / Math.max(0.001, projectedAssumedCostPer1k)) * 1000)
-  const activeTier = GRANT_TIERS.find((t) => t.usd === grantUsd) ?? GRANT_TIERS[1]
+  const crossMatchAllUnavailable =
+    data !== null && data.batchStats.crossMatchRanCount === 0 && data.batchStats.crossMatchUnavailableCount > 0
 
   return (
     <div style={{ minHeight: '100vh', color: '#f1f5f9' }}>
@@ -839,16 +852,18 @@ export default function App() {
                     letterSpacing: '0.06em',
                     padding: '2px 8px',
                     borderRadius: 999,
-                    background: 'rgba(16,185,129,0.16)',
-                    color: '#34d399',
-                    border: '1px solid rgba(16,185,129,0.35)',
+                    background: crossMatchAllUnavailable ? 'rgba(245, 158, 11, 0.16)' : 'rgba(16,185,129,0.16)',
+                    color: crossMatchAllUnavailable ? '#fcd34d' : '#34d399',
+                    border: crossMatchAllUnavailable ? '1px solid rgba(245, 158, 11, 0.38)' : '1px solid rgba(16,185,129,0.35)',
                   }}
                 >
-                  ● VERIFIABLE 5-STAGE PIPELINE
+                  {crossMatchAllUnavailable
+                    ? '● PARTIAL VERIFICATION (CROSS-MATCH UNAVAILABLE)'
+                    : '● VERIFIABLE 5-STAGE PIPELINE'}
                 </span>
               </div>
               <p style={{ margin: '2px 0 0', fontSize: 12, color: '#94a3b8' }}>
-                Live ZTF / ALeRCE &amp; NASA JPL Scout triage with SIMBAD/Gaia TAP cross-match, local visibility, and verifiable evidence links
+                Live ZTF / ALeRCE &amp; NASA JPL Scout triage with SIMBAD/Gaia/SkyBoT cross-match, local visibility, and verifiable links
               </p>
             </div>
           </div>
@@ -938,7 +953,7 @@ export default function App() {
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 700, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#7dd3fc' }}>
               <Compass size={15} />
-              <span>Aitoff All-Sky Projection &amp; +12h Measured Motion Vectors · {geoStatus}</span>
+              <span>Aitoff All-Sky Projection &amp; +12h Linear Motion Vectors · {geoStatus}</span>
             </div>
             <span style={{ fontSize: 11, fontFamily: 'monospace', color: '#94a3b8' }}>
               {data?.scannedAt ? `LAST SWEEP: ${data.scannedAt.replace('T', ' ').slice(0, 19)} UTC` : 'INITIALIZING...'}
@@ -971,13 +986,13 @@ export default function App() {
 
           <div style={{ borderRadius: 16, border: '1px solid rgba(52, 211, 153, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <Orbit size={14} color="#34d399" /> <span>0 SIMBAD &amp; Gaia Matches (3″)</span>
+              <Orbit size={14} color="#34d399" /> <span>ZTF With 0 Catalog/SSO Matches</span>
             </div>
             <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#34d399' }}>
-              {data?.batchStats.noCrossMatchCount ?? '—'}
-              {data && data.batchStats.crossMatchIncompleteCount > 0 && (
+              {data?.batchStats.noCatalogMatchZtfCount ?? '—'}
+              {data && data.batchStats.crossMatchUnavailableCount > 0 && (
                 <span style={{ fontSize: 11, fontWeight: 600, color: '#fbbf24', marginLeft: 8 }}>
-                  ({data.batchStats.crossMatchIncompleteCount} not run)
+                  ({data.batchStats.crossMatchUnavailableCount} unavailable)
                 </span>
               )}
             </div>
@@ -985,10 +1000,13 @@ export default function App() {
 
           <div style={{ borderRadius: 16, border: '1px solid rgba(192, 132, 252, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <Cpu size={14} color="#c084fc" /> <span>Measured LLM Cost / 1k Objects</span>
+              <Cpu size={14} color="#c084fc" /> <span>Measured Cost / 1k Explained</span>
             </div>
-            <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#c084fc' }}>
-              {tokenStats.avgCostPer1kObjectsUsd !== null ? `$${tokenStats.avgCostPer1kObjectsUsd.toFixed(3)}` : 'No LLM calls'}
+            <div style={{ marginTop: 8, fontSize: 24, fontWeight: 800, color: '#c084fc' }}>
+              {tokenStats.avgCostPer1kExplainedUsd !== null ? `$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)}` : 'No LLM calls'}
+            </div>
+            <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2 }}>
+              Sample size n = {tokenStats.objectsExplained} (sweep = $0/object)
             </div>
           </div>
         </section>
@@ -1001,65 +1019,43 @@ export default function App() {
             padding: 18,
           }}
         >
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-            <div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, fontWeight: 800, letterSpacing: '0.07em', textTransform: 'uppercase', color: '#38bdf8' }}>
-                <Sparkles size={14} />
-                <span>Compute &amp; Token Scaling</span>
-                <span style={{ padding: '2px 7px', borderRadius: 999, background: 'rgba(245, 158, 11, 0.2)', color: '#fcd34d', border: '1px solid rgba(245, 158, 11, 0.45)' }}>
-                  PROJECTION (NOT MEASURED)
-                </span>
-              </div>
-              <p style={{ margin: '4px 0 0', fontSize: 13, color: '#cbd5e1' }}>
-                Deterministic code runs Scout, ALeRCE, Cross-Match, Orbit Linker &amp; Skeptic rules at $0 LLM cost. LLM tokens are spent only on Skeptic explanation &amp; Reporter dossier.
-              </p>
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-              {GRANT_TIERS.map((tier) => (
-                <button
-                  key={tier.usd}
-                  type="button"
-                  onClick={() => setGrantUsd(tier.usd)}
-                  style={{
-                    padding: '7px 13px',
-                    borderRadius: 10,
-                    fontSize: 12,
-                    fontWeight: 800,
-                    cursor: 'pointer',
-                    background: grantUsd === tier.usd ? '#38bdf8' : 'rgba(15, 23, 42, 0.85)',
-                    color: grantUsd === tier.usd ? '#020617' : '#cbd5e1',
-                    border: '1px solid rgba(56, 189, 248, 0.35)',
-                  }}
-                >
-                  ${tier.usd.toLocaleString()}
-                </button>
-              ))}
-            </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, fontWeight: 800, letterSpacing: '0.07em', textTransform: 'uppercase', color: '#38bdf8' }}>
+            <Sparkles size={14} />
+            <span>Measured LLM Telemetry &amp; Cost Accounting</span>
+            <span style={{ padding: '2px 7px', borderRadius: 999, background: 'rgba(245, 158, 11, 0.2)', color: '#fcd34d', border: '1px solid rgba(245, 158, 11, 0.45)' }}>
+              {tokenStats.objectsExplained < 100 ? `PROJECTION DISABLED (n = ${tokenStats.objectsExplained} < 100)` : `MEASURED (n = ${tokenStats.objectsExplained})`}
+            </span>
           </div>
+          <p style={{ margin: '6px 0 0', fontSize: 13, color: '#cbd5e1' }}>
+            Deterministic sweep (Scout, ALeRCE, Cross-Match, SkyBoT, Orbit Linker, Skeptic rules) costs <strong>$0.00 in LLM tokens per scanned object</strong>.
+            LLM tokens are billed only per explained object ({tokenStats.lastModel ? `model: ${tokenStats.lastModel}` : 'awaiting first call'}).
+          </p>
 
           <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid rgba(148,163,184,0.16)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
             <div>
-              <div style={{ fontSize: 11, color: '#94a3b8' }}>Session Measured LLM Tokens (Real API Usage)</div>
+              <div style={{ fontSize: 11, color: '#94a3b8' }}>Session Measured LLM Usage (n = {tokenStats.objectsExplained})</div>
               <div style={{ marginTop: 2, fontSize: 18, fontWeight: 800, color: '#34d399' }}>
                 {tokenStats.totalTokens.toLocaleString()} tokens · ${tokenStats.measuredCostUsd.toFixed(6)}
               </div>
               <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
-                {tokenStats.objectsExplained} object(s) explained ({tokenStats.promptTokens} in / {tokenStats.completionTokens} out)
+                {tokenStats.promptTokens} in / {tokenStats.completionTokens} out · {tokenStats.pricingBasis ?? 'not yet measured'}
               </div>
             </div>
             <div>
-              <div style={{ fontSize: 11, color: '#94a3b8' }}>Projected Throughput ({activeTier.plan} — Not Measured)</div>
-              <div style={{ marginTop: 2, fontSize: 18, fontWeight: 800, color: '#fff' }}>
-                ~{projectedObjects.toLocaleString()} objects
+              <div style={{ fontSize: 11, color: '#94a3b8' }}>Large-Scale Dollar Projection</div>
+              <div style={{ marginTop: 2, fontSize: 15, fontWeight: 800, color: '#fcd34d' }}>
+                {tokenStats.objectsExplained >= 100 && tokenStats.avgCostPer1kExplainedUsd !== null
+                  ? `~$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)} per 1k explained`
+                  : `Disabled until n >= 100 explanations (current n = ${tokenStats.objectsExplained})`}
               </div>
               <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
-                Basis: ${projectedAssumedCostPer1k.toFixed(3)}/1k objects ({tokenStats.avgCostPer1kObjectsUsd !== null ? 'from session avg' : 'assumed baseline'})
+                Avoids extrapolating multi-million object budgets from tiny samples.
               </div>
             </div>
             <div>
-              <div style={{ fontSize: 11, color: '#94a3b8' }}>Live Queries Executed per Sweep</div>
+              <div style={{ fontSize: 11, color: '#94a3b8' }}>Per-Scanned vs Per-Explained Cost</div>
               <div style={{ marginTop: 3, fontSize: 12, fontWeight: 600, color: '#e2e8f0' }}>
-                JPL Scout + ALeRCE + SIMBAD TAP + Gaia DR3 TAP
+                Scanned: $0.000/1k · Explained: {tokenStats.avgCostPer1kExplainedUsd !== null ? `$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)}/1k` : 'n/a'}
               </div>
             </div>
           </div>
@@ -1088,13 +1084,13 @@ export default function App() {
                   border: '1px solid rgba(148, 163, 184, 0.25)',
                 }}
               >
-                <Filter size={12} /> <span>0 SIMBAD/Gaia Matches Only</span>
+                <Filter size={12} /> <span>ZTF 0 Catalog/SSO Matches Only</span>
               </button>
             </div>
 
             {loading ? (
               <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15,23,42,0.5)', padding: 48, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
-                <Loader2 size={18} style={{ display: 'inline', marginRight: 8 }} /> Querying Scout, ALeRCE, SIMBAD TAP &amp; Gaia DR3 TAP...
+                <Loader2 size={18} style={{ display: 'inline', marginRight: 8 }} /> Querying Scout, ALeRCE, SIMBAD, Gaia DR3 &amp; SkyBoT...
               </div>
             ) : candidates.length === 0 ? (
               <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15,23,42,0.5)', padding: 32, textAlign: 'center', color: '#94a3b8', fontSize: 12 }}>
@@ -1107,6 +1103,8 @@ export default function App() {
                   const isCopied = copiedCoordId === item.id
                   const simStatus = item.crossMatch.simbad.status
                   const gaiaStatus = item.crossMatch.gaia.status
+                  const skyStatus = item.crossMatch.skybot.status
+                  const faintWarning = item.apparentMagnitude !== null && item.apparentMagnitude > 22
                   return (
                     <div
                       key={item.id}
@@ -1142,6 +1140,11 @@ export default function App() {
                           >
                             Heuristic {item.skeptic.heuristicScore}/100
                           </span>
+                          {faintWarning && (
+                            <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 6px', borderRadius: 6, background: 'rgba(244, 63, 94, 0.18)', color: '#fda4af' }}>
+                              V &gt; 22 (faint/faded)
+                            </span>
+                          )}
                         </div>
                         <span style={{ fontFamily: 'monospace', fontSize: 11, color: '#94a3b8' }}>
                           RA {item.ra}° · Dec {item.dec}°
@@ -1151,7 +1154,7 @@ export default function App() {
                       <div style={{ marginTop: 8, fontSize: 12, color: '#cbd5e1', lineHeight: 1.45 }}>
                         {item.archive === 'NASA JPL Scout' ? (
                           <span>
-                            NEOCP unconfirmed tracklet · {item.detections} obs · H={item.absoluteMagnitudeH ?? 'n/a'} · V={item.apparentMagnitude ?? 'n/a'} · NEO score{' '}
+                            NEOCP unconfirmed tracklet · {item.detections} obs · H={item.absoluteMagnitudeH ?? 'n/a'} · Vmag={item.apparentMagnitude ?? 'n/a'} · NEO score{' '}
                             {item.scoutMetrics?.neoScore ?? 'n/a'}% · {item.motion.posRateArcsecMin ?? 'n/a'}″/min
                           </span>
                         ) : (
@@ -1164,9 +1167,9 @@ export default function App() {
                       </div>
 
                       <div style={{ marginTop: 6, fontSize: 10, fontFamily: 'monospace', color: '#7dd3fc' }}>
-                        SIMBAD (3″): {simStatus === 'not_run' ? 'not run' : simStatus === 'match' ? `${item.crossMatch.simbad.matchCount} match` : '0'} · Gaia DR3 (3″):{' '}
-                        {gaiaStatus === 'not_run' ? 'not run' : gaiaStatus === 'match' ? `${item.crossMatch.gaia.matchCount} match` : '0'} · Rules:{' '}
-                        {item.skeptic.passedCount}P/{item.skeptic.flaggedCount}F/{item.skeptic.notRunCount}NR
+                        {item.archive === 'NASA JPL Scout'
+                          ? `Star catalogs: N/A (fast mover) · Rules: ${item.skeptic.passedCount}P/${item.skeptic.flaggedCount}F/${item.skeptic.notRunCount}NR/${item.skeptic.notApplicableCount}N/A`
+                          : `SIMBAD: ${simStatus} · Gaia: ${gaiaStatus} · SkyBoT: ${skyStatus} · MPC ssdistnr: ${item.ztfMetrics?.ssDistArcsec !== null && item.ztfMetrics?.ssDistArcsec !== undefined ? `${item.ztfMetrics.ssDistArcsec}"` : 'none'} · Rules: ${item.skeptic.passedCount}P/${item.skeptic.flaggedCount}F/${item.skeptic.notRunCount}NR`}
                       </div>
 
                       <div style={{ marginTop: 10, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
@@ -1230,16 +1233,16 @@ export default function App() {
           <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12, lineHeight: 1.65, color: '#94a3b8' }}>
             <li>
               <strong style={{ color: '#e2e8f0' }}>Upstream Dependency:</strong> SkySieve AI prioritizes candidates already published by{' '}
-              <strong>NASA JPL CNEOS Scout</strong> (unconfirmed NEOCP objects) and <strong>ZTF / ALeRCE</strong>; it does not ingest raw telescope pixels or discover objects independently.
+              <strong>NASA JPL CNEOS Scout</strong> and <strong>ZTF / ALeRCE</strong>; consecutive single-epoch ZTF detections in the same field near the ecliptic are often known asteroids (checked via ALeRCE <code style={{ color: '#7dd3fc' }}>ssdistnr</code> and IMCCE SkyBoT).
             </li>
             <li>
-              <strong style={{ color: '#e2e8f0' }}>No Discovery Confirmation or MPC Submission:</strong> This tool cannot confirm discoveries, prove physical reality, or submit astrometry to the Minor Planet Center (MPC). MPC-80 exports are drafts for inspection only.
+              <strong style={{ color: '#e2e8f0' }}>No Discovery Confirmation or MPC Submission:</strong> Cannot confirm discoveries, prove physical reality, or submit astrometry to the Minor Planet Center (MPC).
             </li>
             <li>
-              <strong style={{ color: '#e2e8f0' }}>Catalog &amp; Check Coverage:</strong> Automated cross-matching queries <strong>SIMBAD</strong> and <strong>Gaia DR3</strong> (3″ cone via TAP) only. Pan-STARRS DR2, MPC known-object checks, and LEO/artificial-satellite orbital propagation are not run.
+              <strong style={{ color: '#e2e8f0' }}>Catalog &amp; Ephemeris Scope:</strong> SIMBAD &amp; Gaia DR3 (3″) + SkyBoT (30″) run only on stationary ZTF alerts and are marked <code style={{ color: '#7dd3fc' }}>N/A</code> for moving Scout NEOCP tracklets. The +12h Scout position is a <strong>linear extrapolation</strong> from Mode E instantaneous rates without +12h covariance propagation.
             </li>
             <li>
-              <strong style={{ color: '#e2e8f0' }}>Heuristic Priority Score:</strong> The 0–100 priority score is a transparent ranking heuristic (formula shown per object), not a calibrated statistical probability.
+              <strong style={{ color: '#e2e8f0' }}>Cost Telemetry Policy:</strong> Dollar projections are disabled until at least <strong>n = 100</strong> measured LLM explanations are logged.
             </li>
           </ul>
         </section>
