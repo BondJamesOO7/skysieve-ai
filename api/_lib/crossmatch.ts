@@ -340,6 +340,23 @@ async function querySkybot(ra: number, dec: number, epochIso: string, timeoutMs:
 
   try {
     const res = await fetchWithTimeout(queryUrl, timeoutMs)
+    // IMCCE SkyBoT returns HTTP 204 No Content when 0 Solar System objects are in the cone
+    if (res.status === 204) {
+      attempts.push({ url: queryUrl, httpStatus: 204, detail: '204 No Content (0 SSO in cone)' })
+      return {
+        catalog: 'SkyBoT',
+        status: 'no_match',
+        radiusArcsec: SKYBOT_RADIUS_ARCSEC,
+        queryUrl,
+        browserUrl: queryUrl,
+        queriedAtUtc: nowUtc,
+        matchCount: 0,
+        matches: [],
+        rawSummary: `0 known Solar System objects in ${SKYBOT_RADIUS_ARCSEC}" cone (HTTP 204)`,
+        attempts,
+      }
+    }
+
     const rawText = await res.text()
     if (!res.ok) {
       const detail = `HTTP ${res.status}${rawText ? `: ${cleanSnippet(rawText)}` : ''}`
@@ -355,6 +372,22 @@ async function querySkybot(ra: number, dec: number, epochIso: string, timeoutMs:
         matchCount: 0,
         matches: [],
         rawSummary: detail,
+        attempts,
+      }
+    }
+
+    if (!rawText.trim()) {
+      attempts.push({ url: queryUrl, httpStatus: res.status, detail: `HTTP ${res.status} empty body (0 SSO)` })
+      return {
+        catalog: 'SkyBoT',
+        status: 'no_match',
+        radiusArcsec: SKYBOT_RADIUS_ARCSEC,
+        queryUrl,
+        browserUrl: queryUrl,
+        queriedAtUtc: nowUtc,
+        matchCount: 0,
+        matches: [],
+        rawSummary: `0 known Solar System objects in ${SKYBOT_RADIUS_ARCSEC}" cone`,
         attempts,
       }
     }
