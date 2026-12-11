@@ -93,6 +93,11 @@ export interface SkepticRuleResult {
   evidenceUrl: string
 }
 
+export interface ScoreContribution {
+  label: string
+  points: number
+}
+
 export interface SkepticEvaluation {
   rules: SkepticRuleResult[]
   passedCount: number
@@ -101,6 +106,10 @@ export interface SkepticEvaluation {
   notApplicableCount: number
   heuristicScore: number
   heuristicFormula: string
+  scoreBreakdown: ScoreContribution[]
+  rbFieldUsed: 'DRB' | 'RB' | 'NONE'
+  rbThresholdUsed: number | null
+  isLongLivedVariable: boolean
   priority: 'HIGH' | 'MEDIUM' | 'LOW'
 }
 
@@ -175,6 +184,12 @@ export interface ScanResponse {
     noCatalogMatchZtfCount: number
     crossMatchRanCount: number
     crossMatchUnavailableCount: number
+    longLivedVariableCount: number
+    skySpread: {
+      regionsQueried: number
+      raSpanDeg: number
+      decSpanDeg: number
+    }
     measuredTokensInSweep: number
     measuredCostInSweepUsd: number
   }
@@ -221,6 +236,10 @@ export interface BacktestVariantEval {
   variant: 'first_alert' | 'first_3_days'
   truncatedDetections: number
   totalDetectionsAvailable: number
+  t0Mjd: number | null
+  t0Candid: string | null
+  rbFieldUsed: 'DRB' | 'RB' | 'NONE'
+  rbThresholdUsed: number | null
   triagedAsTransientCandidate: boolean
   simbadTypeMatch: SimbadTypeMatchStatus
   simbadMatchedOtype: string | null
