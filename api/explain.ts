@@ -89,6 +89,7 @@ RULES:
 5. Respond ONLY with valid JSON: {"skepticExplanation": string, "reporterDossier": string}, max 90 words each.`
 
 let cachedDiscoveredGeminiModels: string[] | null = null
+let cachedWorkingGeminiModel: string | null = null
 
 async function discoverGeminiModels(apiKey: string): Promise<string[]> {
   if (cachedDiscoveredGeminiModels && cachedDiscoveredGeminiModels.length > 0) {
@@ -138,9 +139,13 @@ async function tryGeminiModel(apiKey: string, model: string, payloadJson: string
 }
 
 async function callGemini(apiKey: string, payloadJson: string) {
-  const initialCandidates = process.env.GEMINI_MODEL
+  const baseCandidates = process.env.GEMINI_MODEL
     ? [process.env.GEMINI_MODEL]
     : ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3-flash-preview', 'gemini-flash-latest']
+
+  const initialCandidates = cachedWorkingGeminiModel
+    ? [cachedWorkingGeminiModel, ...baseCandidates.filter((m) => m !== cachedWorkingGeminiModel)]
+    : baseCandidates
 
   let lastError = 'No Gemini model succeeded'
 
@@ -148,13 +153,12 @@ async function callGemini(apiKey: string, payloadJson: string) {
     for (const model of models) {
       let res = await tryGeminiModel(apiKey, model, payloadJson, true)
       if (res.status === 400) {
-        // Retry without thinkingConfig if this specific model rejects it
         res = await tryGeminiModel(apiKey, model, payloadJson, false)
       }
       if (!res.ok) {
         const errBody = await res.text()
         lastError = `Gemini (${model}) HTTP ${res.status}: ${errBody.slice(0, 140)}`
-        if (res.status === 404 || res.status === 400) continue
+        if (res.status === 404 || res.status === 400 || res.status === 429) continue
         throw new Error(lastError)
       }
 
@@ -181,6 +185,7 @@ async function callGemini(apiKey: string, payloadJson: string) {
         continue
       }
 
+      cachedWorkingGeminiModel = model
       const promptTokens = data.usageMetadata?.promptTokenCount ?? 0
       const completionTokens = data.usageMetadata?.candidatesTokenCount ?? 0
       const totalTokens = data.usageMetadata?.totalTokenCount ?? promptTokens + completionTokens
@@ -203,7 +208,7 @@ async function callGemini(apiKey: string, payloadJson: string) {
   if (firstAttempt) return firstAttempt
 
   const discovered = await discoverGeminiModels(apiKey)
-  const remaining = discovered.filter((m) => !initialCandidates.includes(m)).slice(0, 4)
+  const remaining = discovered.filter((m) => !initialCandidates.includes(m)).slice(0, 6)
   if (remaining.length > 0) {
     const secondAttempt = await tryList(remaining)
     if (secondAttempt) return secondAttempt
