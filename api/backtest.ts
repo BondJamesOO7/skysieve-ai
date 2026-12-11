@@ -136,19 +136,19 @@ async function buildSeedCohort(perClass: number): Promise<BenchmarkSeedItem[]> {
   const [btsCsv, agnRes, cvRes, bogusRes, astRes] = await Promise.all([
     fetchTextTimeout('https://sites.astro.caltech.edu/ztf/bts/explorer.php?format=csv', 5000),
     fetchJsonTimeout<{ items?: ALeRCEObjectRow[] }>(
-      `https://api.alerce.online/ztf/v1/objects/?classifier=lc_classifier&class=AGN&ndet=20&firstmjd=59945&page=1&page_size=${target}`,
+      `https://api.alerce.online/ztf/v1/objects/?classifier=lc_classifier&class=AGN&ndet=20&page=1&page_size=${target}`,
       4500,
     ),
     fetchJsonTimeout<{ items?: ALeRCEObjectRow[] }>(
-      `https://api.alerce.online/ztf/v1/objects/?classifier=lc_classifier&class=CV%2FNova&ndet=20&firstmjd=59945&page=1&page_size=${target}`,
+      `https://api.alerce.online/ztf/v1/objects/?classifier=lc_classifier&class=CV%2FNova&ndet=20&page=1&page_size=${target}`,
       4500,
     ),
     fetchJsonTimeout<{ items?: ALeRCEObjectRow[] }>(
-      `https://api.alerce.online/ztf/v1/objects/?classifier=stamp_classifier&class=bogus&firstmjd=59945&page=1&page_size=${target}`,
+      `https://api.alerce.online/ztf/v1/objects/?classifier=stamp_classifier&class=bogus&order_by=lastmjd&order_mode=DESC&page=1&page_size=${target}`,
       4500,
     ),
     fetchJsonTimeout<{ items?: ALeRCEObjectRow[] }>(
-      `https://api.alerce.online/ztf/v1/objects/?classifier=stamp_classifier&class=asteroid&firstmjd=59945&page=1&page_size=${target}`,
+      `https://api.alerce.online/ztf/v1/objects/?classifier=stamp_classifier&class=asteroid&order_by=lastmjd&order_mode=DESC&page=1&page_size=${target}`,
       4500,
     ),
   ])
