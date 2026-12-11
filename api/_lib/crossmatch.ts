@@ -11,7 +11,7 @@ const STAR_RADIUS_ARCSEC = 3
 const STAR_RADIUS_DEG = STAR_RADIUS_ARCSEC / 3600
 const SKYBOT_RADIUS_ARCSEC = 30
 const CACHE_TTL_MS = 30 * 60 * 1000
-const DEFAULT_BATCH_TIMEOUT_MS = 5500
+const DEFAULT_BATCH_TIMEOUT_MS = 4500
 const SINGLE_TIMEOUT_MS = 11000
 
 const STANDARD_HEADERS = {
@@ -67,7 +67,6 @@ export function buildGaiaUrls(ra: number, dec: number, mirrorIdx = 0) {
   const raStr = ra.toFixed(6)
   const decStr = dec.toFixed(6)
   const radStr = STAR_RADIUS_DEG.toFixed(9)
-  // POINT(ra, dec) without 'ICRS' works on both Heidelberg GAVO DaCHS and ESA TAP
   const adql = `SELECT TOP 5 source_id, ra, dec, phot_g_mean_mag, parallax, pmra, pmdec FROM gaiadr3.gaia_source WHERE 1 = CONTAINS(POINT(ra, dec), CIRCLE(${raStr}, ${decStr}, ${radStr}))`
   const queryUrl = `${endpoint}?REQUEST=doQuery&LANG=ADQL&FORMAT=json&QUERY=${encodeURIComponent(adql)}`
   return { queryUrl, browserUrl: queryUrl }
@@ -261,65 +260,61 @@ async function queryGaia(ra: number, dec: number, timeoutMs: number): Promise<Ca
   for (let i = 0; i < GAIA_MIRRORS.length; i++) {
     const { queryUrl, browserUrl } = buildGaiaUrls(ra, dec, i)
     lastUrls = { queryUrl, browserUrl }
-    for (let retry = 0; retry < 2; retry++) {
-      try {
-        const res = await fetchWithTimeout(queryUrl, timeoutMs)
-        if (!res.ok) {
-          const body = await res.text().catch(() => '')
-          const snip = cleanSnippet(body)
-          lastReason = res.status === 429 || res.status === 503 ? `rate_limited_http_${res.status}` : `http_${res.status}`
-          attempts.push({ url: queryUrl, httpStatus: res.status, detail: `HTTP ${res.status}${snip ? `: ${snip}` : ''}` })
-          if (res.status === 503 && retry === 0) continue
-          break
-        }
-
-        const json = (await res.json()) as TapJsonPayload
-        const parsed = parseTapRows(json)
-        const matches: GaiaMatch[] = parsed
-          .map((r) => {
-            const mRa = Number(r.ra)
-            const mDec = Number(r.dec)
-            const gMag = r.phot_g_mean_mag !== null && r.phot_g_mean_mag !== undefined ? Number(r.phot_g_mean_mag) : null
-            const plx = r.parallax !== null && r.parallax !== undefined ? Number(r.parallax) : null
-            const pmra = r.pmra !== null && r.pmra !== undefined ? Number(r.pmra) : null
-            const pmdec = r.pmdec !== null && r.pmdec !== undefined ? Number(r.pmdec) : null
-            return {
-              sourceId: String(r.source_id ?? ''),
-              ra: Number.isFinite(mRa) ? mRa : ra,
-              dec: Number.isFinite(mDec) ? mDec : dec,
-              photGMeanMag: gMag !== null && Number.isFinite(gMag) ? Number(gMag.toFixed(3)) : null,
-              parallax: plx !== null && Number.isFinite(plx) ? Number(plx.toFixed(3)) : null,
-              pmra: pmra !== null && Number.isFinite(pmra) ? Number(pmra.toFixed(3)) : null,
-              pmdec: pmdec !== null && Number.isFinite(pmdec) ? Number(pmdec.toFixed(3)) : null,
-              sepArcsec: Number.isFinite(mRa) && Number.isFinite(mDec) ? haversineArcsec(ra, dec, mRa, mDec) : 0,
-            }
-          })
-          .sort((a, b) => a.sepArcsec - b.sepArcsec)
-
-        attempts.push({ url: queryUrl, httpStatus: res.status, detail: `200 OK (${matches.length} rows)` })
-        return {
-          catalog: 'Gaia DR3',
-          status: matches.length > 0 ? 'match' : 'no_match',
-          radiusArcsec: STAR_RADIUS_ARCSEC,
-          queryUrl,
-          browserUrl,
-          queriedAtUtc: nowUtc,
-          matchCount: matches.length,
-          matches,
-          rawSummary:
-            matches.length > 0
-              ? matches
-                  .map((m) => `Gaia DR3 ${m.sourceId}${m.photGMeanMag !== null ? ` (G=${m.photGMeanMag.toFixed(2)})` : ''} (${m.sepArcsec}")`)
-                  .join('; ')
-              : '0 rows returned within 3.0"',
-          attempts,
-        }
-      } catch (err) {
-        const isAbort = err instanceof Error && err.name === 'AbortError'
-        lastReason = isAbort ? 'timeout' : 'network_error'
-        attempts.push({ url: queryUrl, httpStatus: null, detail: isAbort ? `Timeout (${timeoutMs}ms)` : 'Network error' })
-        break
+    try {
+      const res = await fetchWithTimeout(queryUrl, timeoutMs)
+      if (!res.ok) {
+        const body = await res.text().catch(() => '')
+        const snip = cleanSnippet(body)
+        lastReason = res.status === 429 || res.status === 503 ? `rate_limited_http_${res.status}` : `http_${res.status}`
+        attempts.push({ url: queryUrl, httpStatus: res.status, detail: `HTTP ${res.status}${snip ? `: ${snip}` : ''}` })
+        continue
       }
+
+      const json = (await res.json()) as TapJsonPayload
+      const parsed = parseTapRows(json)
+      const matches: GaiaMatch[] = parsed
+        .map((r) => {
+          const mRa = Number(r.ra)
+          const mDec = Number(r.dec)
+          const gMag = r.phot_g_mean_mag !== null && r.phot_g_mean_mag !== undefined ? Number(r.phot_g_mean_mag) : null
+          const plx = r.parallax !== null && r.parallax !== undefined ? Number(r.parallax) : null
+          const pmra = r.pmra !== null && r.pmra !== undefined ? Number(r.pmra) : null
+          const pmdec = r.pmdec !== null && r.pmdec !== undefined ? Number(r.pmdec) : null
+          return {
+            sourceId: String(r.source_id ?? ''),
+            ra: Number.isFinite(mRa) ? mRa : ra,
+            dec: Number.isFinite(mDec) ? mDec : dec,
+            photGMeanMag: gMag !== null && Number.isFinite(gMag) ? Number(gMag.toFixed(3)) : null,
+            parallax: plx !== null && Number.isFinite(plx) ? Number(plx.toFixed(3)) : null,
+            pmra: pmra !== null && Number.isFinite(pmra) ? Number(pmra.toFixed(3)) : null,
+            pmdec: pmdec !== null && Number.isFinite(pmdec) ? Number(pmdec.toFixed(3)) : null,
+            sepArcsec: Number.isFinite(mRa) && Number.isFinite(mDec) ? haversineArcsec(ra, dec, mRa, mDec) : 0,
+          }
+        })
+        .sort((a, b) => a.sepArcsec - b.sepArcsec)
+
+      attempts.push({ url: queryUrl, httpStatus: res.status, detail: `200 OK (${matches.length} rows)` })
+      return {
+        catalog: 'Gaia DR3',
+        status: matches.length > 0 ? 'match' : 'no_match',
+        radiusArcsec: STAR_RADIUS_ARCSEC,
+        queryUrl,
+        browserUrl,
+        queriedAtUtc: nowUtc,
+        matchCount: matches.length,
+        matches,
+        rawSummary:
+          matches.length > 0
+            ? matches
+                .map((m) => `Gaia DR3 ${m.sourceId}${m.photGMeanMag !== null ? ` (G=${m.photGMeanMag.toFixed(2)})` : ''} (${m.sepArcsec}")`)
+                .join('; ')
+            : '0 rows returned within 3.0"',
+        attempts,
+      }
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === 'AbortError'
+      lastReason = isAbort ? 'timeout' : 'network_error'
+      attempts.push({ url: queryUrl, httpStatus: null, detail: isAbort ? `Timeout (${timeoutMs}ms)` : 'Network error' })
     }
   }
 
@@ -343,102 +338,16 @@ async function querySkybot(ra: number, dec: number, epochIso: string, timeoutMs:
   const queryUrl = buildSkybotUrl(ra, dec, epochIso)
   const attempts: QueryAttemptLog[] = []
 
-  for (let retry = 0; retry < 2; retry++) {
-    try {
-      const res = await fetchWithTimeout(queryUrl, timeoutMs)
-      if (!res.ok) {
-        const body = await res.text().catch(() => '')
-        const detail = `HTTP ${res.status}${body ? `: ${cleanSnippet(body)}` : ''}`
-        attempts.push({ url: queryUrl, httpStatus: res.status, detail })
-        if (res.status >= 500 && retry === 0) continue
-        return {
-          catalog: 'SkyBoT',
-          status: 'not_run',
-          reason: `http_${res.status}`,
-          radiusArcsec: SKYBOT_RADIUS_ARCSEC,
-          queryUrl,
-          browserUrl: queryUrl,
-          queriedAtUtc: nowUtc,
-          matchCount: 0,
-          matches: [],
-          rawSummary: detail,
-          attempts,
-        }
-      }
-
-      const json = (await res.json()) as {
-        flag?: number
-        message?: string
-        columns?: Array<{ name?: string }>
-        data?: Array<Array<unknown> | Record<string, unknown>>
-      }
-
-      if (json.flag === -1) {
-        const msg = json.message || 'SkyBoT returned flag=-1'
-        attempts.push({ url: queryUrl, httpStatus: res.status, detail: msg })
-        return {
-          catalog: 'SkyBoT',
-          status: 'not_run',
-          reason: 'skybot_error',
-          radiusArcsec: SKYBOT_RADIUS_ARCSEC,
-          queryUrl,
-          browserUrl: queryUrl,
-          queriedAtUtc: nowUtc,
-          matchCount: 0,
-          matches: [],
-          rawSummary: msg,
-          attempts,
-        }
-      }
-
-      const cols = Array.isArray(json.columns) ? json.columns.map((c) => String(c?.name ?? '').toLowerCase()) : []
-      const rows = Array.isArray(json.data) ? json.data : []
-      const matches: SkybotMatch[] = rows.map((row) => {
-        const rec: Record<string, unknown> = {}
-        if (Array.isArray(row)) {
-          cols.forEach((col, i) => {
-            rec[col] = row[i]
-          })
-        } else if (row && typeof row === 'object') {
-          for (const [k, v] of Object.entries(row)) rec[k.toLowerCase()] = v
-        }
-        const sep = Number(rec.sep ?? rec.dist ?? rec.posunc ?? 0)
-        const mv = rec.mv !== undefined && rec.mv !== null ? Number(rec.mv) : null
-        const err = rec.errpos !== undefined && rec.errpos !== null ? Number(rec.errpos) : null
-        return {
-          name: String(rec.name ?? rec.num ?? 'Known SSO'),
-          className: String(rec.type ?? rec.class ?? 'Solar System Object'),
-          mv: mv !== null && Number.isFinite(mv) ? Number(mv.toFixed(2)) : null,
-          errArcsec: err !== null && Number.isFinite(err) ? Number(err.toFixed(2)) : null,
-          sepArcsec: Number.isFinite(sep) ? Number(sep.toFixed(2)) : 0,
-        }
-      })
-
-      attempts.push({ url: queryUrl, httpStatus: res.status, detail: `200 OK (flag=${json.flag}, ${matches.length} SSO)` })
-      return {
-        catalog: 'SkyBoT',
-        status: matches.length > 0 ? 'match' : 'no_match',
-        radiusArcsec: SKYBOT_RADIUS_ARCSEC,
-        queryUrl,
-        browserUrl: queryUrl,
-        queriedAtUtc: nowUtc,
-        matchCount: matches.length,
-        matches,
-        rawSummary:
-          matches.length > 0
-            ? matches.map((m) => `${m.name} [${m.className}] (sep ${m.sepArcsec}", V=${m.mv ?? 'n/a'})`).join('; ')
-            : `0 known Solar System objects in ${SKYBOT_RADIUS_ARCSEC}" cone`,
-        attempts,
-      }
-    } catch (err) {
-      const isAbort = err instanceof Error && err.name === 'AbortError'
-      const detail = isAbort ? `Timeout (${timeoutMs}ms)` : 'Network/parse error'
-      attempts.push({ url: queryUrl, httpStatus: null, detail })
-      if (isAbort && retry === 0) continue
+  try {
+    const res = await fetchWithTimeout(queryUrl, timeoutMs)
+    const rawText = await res.text()
+    if (!res.ok) {
+      const detail = `HTTP ${res.status}${rawText ? `: ${cleanSnippet(rawText)}` : ''}`
+      attempts.push({ url: queryUrl, httpStatus: res.status, detail })
       return {
         catalog: 'SkyBoT',
         status: 'not_run',
-        reason: isAbort ? 'timeout' : 'network_error',
+        reason: `http_${res.status}`,
         radiusArcsec: SKYBOT_RADIUS_ARCSEC,
         queryUrl,
         browserUrl: queryUrl,
@@ -449,20 +358,107 @@ async function querySkybot(ra: number, dec: number, epochIso: string, timeoutMs:
         attempts,
       }
     }
-  }
 
-  return {
-    catalog: 'SkyBoT',
-    status: 'not_run',
-    reason: 'network_error',
-    radiusArcsec: SKYBOT_RADIUS_ARCSEC,
-    queryUrl,
-    browserUrl: queryUrl,
-    queriedAtUtc: nowUtc,
-    matchCount: 0,
-    matches: [],
-    rawSummary: attempts.map((a) => a.detail).join(' | '),
-    attempts,
+    let json: {
+      flag?: number
+      message?: string
+      columns?: Array<{ name?: string }>
+      data?: Array<Array<unknown> | Record<string, unknown>>
+    }
+    try {
+      json = JSON.parse(rawText)
+    } catch {
+      const detail = `Non-JSON (${res.status}): ${cleanSnippet(rawText) || 'empty body'}`
+      attempts.push({ url: queryUrl, httpStatus: res.status, detail })
+      return {
+        catalog: 'SkyBoT',
+        status: 'not_run',
+        reason: 'parse_error',
+        radiusArcsec: SKYBOT_RADIUS_ARCSEC,
+        queryUrl,
+        browserUrl: queryUrl,
+        queriedAtUtc: nowUtc,
+        matchCount: 0,
+        matches: [],
+        rawSummary: detail,
+        attempts,
+      }
+    }
+
+    if (json.flag === -1) {
+      const msg = json.message || 'SkyBoT returned flag=-1'
+      attempts.push({ url: queryUrl, httpStatus: res.status, detail: msg })
+      return {
+        catalog: 'SkyBoT',
+        status: 'not_run',
+        reason: 'skybot_error',
+        radiusArcsec: SKYBOT_RADIUS_ARCSEC,
+        queryUrl,
+        browserUrl: queryUrl,
+        queriedAtUtc: nowUtc,
+        matchCount: 0,
+        matches: [],
+        rawSummary: msg,
+        attempts,
+      }
+    }
+
+    const cols = Array.isArray(json.columns) ? json.columns.map((c) => String(c?.name ?? '').toLowerCase()) : []
+    const rows = Array.isArray(json.data) ? json.data : []
+    const matches: SkybotMatch[] = rows.map((row) => {
+      const rec: Record<string, unknown> = {}
+      if (Array.isArray(row)) {
+        cols.forEach((col, i) => {
+          rec[col] = row[i]
+        })
+      } else if (row && typeof row === 'object') {
+        for (const [k, v] of Object.entries(row)) rec[k.toLowerCase()] = v
+      }
+      const sep = Number(rec.sep ?? rec.dist ?? rec.posunc ?? 0)
+      const mv = rec.mv !== undefined && rec.mv !== null ? Number(rec.mv) : null
+      const err = rec.errpos !== undefined && rec.errpos !== null ? Number(rec.errpos) : null
+      return {
+        name: String(rec.name ?? rec.num ?? 'Known SSO'),
+        className: String(rec.type ?? rec.class ?? 'Solar System Object'),
+        mv: mv !== null && Number.isFinite(mv) ? Number(mv.toFixed(2)) : null,
+        errArcsec: err !== null && Number.isFinite(err) ? Number(err.toFixed(2)) : null,
+        sepArcsec: Number.isFinite(sep) ? Number(sep.toFixed(2)) : 0,
+      }
+    })
+
+    attempts.push({ url: queryUrl, httpStatus: res.status, detail: `200 OK (flag=${json.flag}, ${matches.length} SSO)` })
+    return {
+      catalog: 'SkyBoT',
+      status: matches.length > 0 ? 'match' : 'no_match',
+      radiusArcsec: SKYBOT_RADIUS_ARCSEC,
+      queryUrl,
+      browserUrl: queryUrl,
+      queriedAtUtc: nowUtc,
+      matchCount: matches.length,
+      matches,
+      rawSummary:
+        matches.length > 0
+          ? matches.map((m) => `${m.name} [${m.className}] (sep ${m.sepArcsec}", V=${m.mv ?? 'n/a'})`).join('; ')
+          : `0 known Solar System objects in ${SKYBOT_RADIUS_ARCSEC}" cone`,
+      attempts,
+    }
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError'
+    const detail = isAbort ? `Timeout (${timeoutMs}ms)` : `Network err: ${err instanceof Error ? err.message : 'unknown'}`
+    attempts.push({ url: queryUrl, httpStatus: null, detail })
+    return {
+      catalog: 'SkyBoT',
+      status: 'not_run',
+      reason: isAbort ? 'timeout' : 'network_error',
+      radiusArcsec: SKYBOT_RADIUS_ARCSEC,
+      queryUrl,
+      browserUrl: queryUrl,
+      queriedAtUtc: nowUtc,
+      matchCount: 0,
+      matches: [],
+      rawSummary: detail,
+      attempts,
+    }
   }
 }
 
