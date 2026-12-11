@@ -1,206 +1,248 @@
 import { useState } from 'react'
-import { Download, ExternalLink, FlaskConical, Loader2, Play, Sparkles } from 'lucide-react'
-import type { ExplainResponse, SkyCandidate } from '../../api/_lib/types'
-import { computeVisibilityReport, type ObserverLocation } from '../lib/astronomy'
+import { Download, Eye, ExternalLink, FlaskConical, Loader2, Play, Square } from 'lucide-react'
+import type {
+  BacktestClass,
+  BacktestEvaluatedObject,
+  BenchmarkSeedItem,
+  ExplainResponse,
+  VisionTriageResponse,
+} from '../../api/_lib/types'
+import { BENCHMARK_VERSION, FIXED_BENCHMARK_ITEMS } from '../data/benchmarkDataset'
+import type { ObserverLocation } from '../lib/astronomy'
 
-interface BacktestItem {
-  groundTruthGroup: string
-  candidate: SkyCandidate
+interface VariantMetrics {
+  n: number
+  tp: number
+  fp: number
+  fn: number
+  tn: number
+  precisionPct: number | null
+  recallPct: number | null
+  byClass: Record<
+    BacktestClass,
+    {
+      n: number
+      triagedPositive: number
+      rejected: number
+      simbadTypeMatch: number
+      simbadOtherMatch: number
+      gaiaOk: number
+      skybotOk: number
+    }
+  >
 }
 
-interface CohortApiResponse {
-  ok: boolean
-  testedAtUtc: string
-  cohortsQueried: Array<{ label: string; url: string }>
-  items: BacktestItem[]
-  error?: string
-}
+function computeVariantMetrics(
+  items: BacktestEvaluatedObject[],
+  pick: (o: BacktestEvaluatedObject) => BacktestEvaluatedObject['firstAlert'],
+): VariantMetrics {
+  const classes: BacktestClass[] = ['SN', 'AGN', 'CV_STAR', 'BOGUS_ARTIFACT', 'ASTEROID']
+  const byClass = Object.fromEntries(
+    classes.map((c) => [
+      c,
+      { n: 0, triagedPositive: 0, rejected: 0, simbadTypeMatch: 0, simbadOtherMatch: 0, gaiaOk: 0, skybotOk: 0 },
+    ]),
+  ) as VariantMetrics['byClass']
 
-interface BacktestSummary {
-  totalObjects: number
-  snePassedRbAndDet: number
-  sneTotal: number
-  knownMatchedInSimbadOrGaia: number
-  knownStarOrAgnTotal: number
-  asteroidFlaggedOrSso: number
-  asteroidTotal: number
-}
+  let tp = 0
+  let fp = 0
+  let fn = 0
+  let tn = 0
 
-interface BacktestView {
-  testedAtUtc: string
-  cohortsQueried: Array<{ label: string; url: string }>
-  summary: BacktestSummary
-  items: BacktestItem[]
-}
+  for (const row of items) {
+    const v = pick(row)
+    const cls = row.seed.expectedClass
+    const bucket = byClass[cls]
+    bucket.n += 1
+    if (v.triagedAsTransientCandidate) bucket.triagedPositive += 1
+    else bucket.rejected += 1
 
-function buildSummary(items: BacktestItem[]): BacktestSummary {
-  const knownStarOrAgn = items.filter(
-    (i) => i.groundTruthGroup === 'AGN (Known Extragalactic)' || i.groundTruthGroup === 'CV/Nova (Known Star)',
-  )
-  const knownMatchedInSimbadOrGaia = knownStarOrAgn.filter(
-    (i) => i.candidate.crossMatch.simbad.status === 'match' || i.candidate.crossMatch.gaia.status === 'match',
-  ).length
-  const sneItems = items.filter((i) => i.groundTruthGroup === 'SNIa (Transient)')
-  const snePassedRbAndDet = sneItems.filter((i) => {
-    const detRule = i.candidate.skeptic.rules.find((r) => r.id === 'detection_count')
-    const rbRule = i.candidate.skeptic.rules.find((r) => r.id === 'real_bogus_score')
-    return detRule?.status === 'PASS' && rbRule?.status === 'PASS'
-  }).length
-  const asteroidItems = items.filter((i) => i.groundTruthGroup === 'Asteroid (Solar System)')
-  const asteroidFlaggedOrSso = asteroidItems.filter((i) => {
-    const ssoRule = i.candidate.skeptic.rules.find((r) => r.id === 'solar_system_match')
-    const detRule = i.candidate.skeptic.rules.find((r) => r.id === 'detection_count')
-    return ssoRule?.status === 'FLAG' || detRule?.status === 'FLAG'
-  }).length
+    if (v.simbadTypeMatch === 'type_match') bucket.simbadTypeMatch += 1
+    if (v.simbadTypeMatch === 'other_match') bucket.simbadOtherMatch += 1
+    if (v.candidate.crossMatch.gaia.status === 'match' || v.candidate.crossMatch.gaia.status === 'no_match') {
+      bucket.gaiaOk += 1
+    }
+    if (v.candidate.crossMatch.skybot.status === 'match' || v.candidate.crossMatch.skybot.status === 'no_match') {
+      bucket.skybotOk += 1
+    }
 
-  return {
-    totalObjects: items.length,
-    snePassedRbAndDet,
-    sneTotal: sneItems.length,
-    knownMatchedInSimbadOrGaia,
-    knownStarOrAgnTotal: knownStarOrAgn.length,
-    asteroidFlaggedOrSso,
-    asteroidTotal: asteroidItems.length,
+    const expectedPositive = cls === 'SN'
+    if (expectedPositive && v.triagedAsTransientCandidate) tp += 1
+    else if (!expectedPositive && v.triagedAsTransientCandidate) fp += 1
+    else if (expectedPositive && !v.triagedAsTransientCandidate) fn += 1
+    else tn += 1
   }
+
+  const precisionPct = tp + fp > 0 ? Number(((tp / (tp + fp)) * 100).toFixed(1)) : null
+  const recallPct = tp + fn > 0 ? Number(((tp / (tp + fn)) * 100).toFixed(1)) : null
+  return { n: items.length, tp, fp, fn, tn, precisionPct, recallPct, byClass }
+}
+
+const CLASS_TITLES: Record<BacktestClass, string> = {
+  SN: 'SN (BTS/TNS Spectroscopic)',
+  AGN: 'AGN (ALeRCE Label)',
+  CV_STAR: 'CV/Nova (ALeRCE Label)',
+  BOGUS_ARTIFACT: 'Bogus Artifact (ALeRCE Label)',
+  ASTEROID: 'Asteroid (ALeRCE Label)',
 }
 
 export function ArchivalBacktestPanel({
-  observer,
-  onUsageLogged,
+  observer: _observer,
+  onUsageLogged: _onUsageLogged,
 }: {
   observer: ObserverLocation
   onUsageLogged: (resp: ExplainResponse) => void
 }) {
-  const [loading, setLoading] = useState(false)
+  const [dataset, setDataset] = useState<BenchmarkSeedItem[]>(FIXED_BENCHMARK_ITEMS)
+  const [datasetLabel, setDatasetLabel] = useState<string>(BENCHMARK_VERSION)
+  const [seeding, setSeeding] = useState(false)
+  const [running, setRunning] = useState(false)
+  const [abortFlag, setAbortFlag] = useState(false)
+  const [progress, setProgress] = useState<{ done: number; total: number }>({ done: 0, total: 0 })
+  const [evaluated, setEvaluated] = useState<BacktestEvaluatedObject[]>([])
   const [error, setError] = useState<string | null>(null)
-  const [result, setResult] = useState<BacktestView | null>(null)
-  const [llmRunning, setLlmRunning] = useState(false)
-  const [llmProgress, setLlmProgress] = useState<{ done: number; total: number }>({ done: 0, total: 0 })
-  const [llmResults, setLlmResults] = useState<Record<string, ExplainResponse>>({})
+  const [variantTab, setVariantTab] = useState<'first_alert' | 'first_3_days'>('first_alert')
 
-  const runBacktest = async () => {
-    setLoading(true)
+  // Optional Multimodal Vision Experiment
+  const [visionRunning, setVisionRunning] = useState(false)
+  const [visionResults, setVisionResults] = useState<Record<string, VisionTriageResponse>>({})
+  const [visionNotice, setVisionNotice] = useState<string | null>(null)
+
+  const expandTo100PerClass = async () => {
+    setSeeding(true)
     setError(null)
-    setLlmResults({})
     try {
-      const cohorts = ['snia', 'agn', 'cv', 'asteroid'] as const
-      const responses = await Promise.all(
-        cohorts.map(async (c) => {
-          const res = await fetch(`/api/backtest?cohort=${c}`)
-          if (!res.ok) {
-            const txt = await res.text()
-            throw new Error(`Cohort ${c} HTTP ${res.status}: ${txt.slice(0, 120)}`)
-          }
-          return (await res.json()) as CohortApiResponse
-        }),
-      )
-
-      const seen = new Set<string>()
-      const mergedItems: BacktestItem[] = []
-      const mergedCohorts: Array<{ label: string; url: string }> = []
-      for (const r of responses) {
-        if (!r.ok) continue
-        mergedCohorts.push(...(r.cohortsQueried ?? []))
-        for (const it of r.items ?? []) {
-          if (seen.has(it.candidate.id)) continue
-          seen.add(it.candidate.id)
-          mergedItems.push(it)
-        }
+      const res = await fetch('/api/backtest?action=seed&per_class=100')
+      if (!res.ok) throw new Error(`Seed HTTP ${res.status}`)
+      const json = (await res.json()) as { ok: boolean; items?: BenchmarkSeedItem[] }
+      if (json.ok && json.items && json.items.length > 0) {
+        setDataset(json.items)
+        setDatasetLabel(`expanded-frozen-${json.items.length}-objects`)
+        setEvaluated([])
+        setVisionResults({})
+      } else {
+        setError('Could not expand dataset from ALeRCE/BTS.')
       }
-
-      if (mergedItems.length === 0) {
-        setError('No archival objects returned from ALeRCE.')
-        return
-      }
-
-      setResult({
-        testedAtUtc: new Date().toISOString(),
-        cohortsQueried: mergedCohorts,
-        summary: buildSummary(mergedItems),
-        items: mergedItems,
-      })
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Network error running backtest')
+      setError(err instanceof Error ? err.message : 'Failed loading 100/class cohort')
     } finally {
-      setLoading(false)
+      setSeeding(false)
     }
   }
 
-  const runGeminiBatch = async () => {
-    if (!result || result.items.length === 0) return
-    setLlmRunning(true)
-    const items = result.items
-    let doneCount = 0
-    setLlmProgress({ done: 0, total: items.length })
+  const runFixedBacktest = async () => {
+    setRunning(true)
+    setAbortFlag(false)
+    setError(null)
+    setEvaluated([])
+    setVisionResults({})
+    setProgress({ done: 0, total: dataset.length })
 
-    for (const { candidate } of items) {
-      const vis = computeVisibilityReport(candidate.ra, candidate.dec, candidate.motion, observer)
+    const batchSize = 2 // 2 objects per Vercel call keeps every invocation well under 10s
+    let stopped = false
+
+    for (let i = 0; i < dataset.length && !stopped; i += batchSize) {
+      if (abortFlag) {
+        stopped = true
+        break
+      }
+      const slice = dataset.slice(i, i + batchSize)
       try {
-        const res = await fetch('/api/explain', {
+        const res = await fetch('/api/backtest', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            candidate,
-            visibility: {
-              observerLabel: vis.observer.label,
-              latitude: vis.observer.latitude,
-              longitude: vis.observer.longitude,
-              targetAltNowDeg: vis.targetAltNowDeg,
-              sunAltNowDeg: vis.sunAltNowDeg,
-              moonAltNowDeg: vis.moonAltNowDeg,
-              moonIlluminationPct: vis.moonIlluminationPct,
-              moonSeparationDeg: vis.moonSeparationNowDeg,
-              darkObservableHoursNext24h: vis.darkObservableHoursNext24h,
-              projectedPlus12hRa: vis.plus12h.nextRaDeg,
-              projectedPlus12hDec: vis.plus12h.nextDecDeg,
-            },
-          }),
+          body: JSON.stringify({ items: slice }),
         })
-        const json = (await res.json()) as ExplainResponse
-        if (json.ok) {
-          setLlmResults((prev) => ({ ...prev, [candidate.id]: json }))
-          if (json.llmStatus === 'completed') {
-            onUsageLogged(json)
+        if (res.ok) {
+          const json = (await res.json()) as { ok: boolean; evaluated?: BacktestEvaluatedObject[] }
+          if (json.ok && Array.isArray(json.evaluated)) {
+            setEvaluated((prev) => [...prev, ...json.evaluated!])
           }
         }
       } catch {
-        // Ignore single failure
-      } finally {
-        doneCount += 1
-        setLlmProgress({ done: doneCount, total: items.length })
+        // Continue remaining batches
       }
-      if (doneCount < items.length) {
-        await new Promise((r) => window.setTimeout(r, 2000))
-      }
+      setProgress({ done: Math.min(dataset.length, i + slice.length), total: dataset.length })
     }
-    setLlmRunning(false)
+    setRunning(false)
   }
 
-  const exportBacktestJson = () => {
-    if (!result) return
+  const runVisionExperiment = async () => {
+    if (evaluated.length === 0) return
+    setVisionRunning(true)
+    setVisionNotice(null)
+
+    // Pick balanced sample: up to 5 real astrophysical (SN/AGN/CV) + up to 5 bogus negatives with candid
+    const realPool = evaluated
+      .filter((e) => e.firstAlertCandid && (e.seed.expectedClass === 'SN' || e.seed.expectedClass === 'AGN' || e.seed.expectedClass === 'CV_STAR'))
+      .slice(0, 5)
+    const bogusPool = evaluated
+      .filter((e) => e.firstAlertCandid && e.seed.expectedClass === 'BOGUS_ARTIFACT')
+      .slice(0, 5)
+    const sample = [...realPool, ...bogusPool]
+
+    if (sample.length === 0) {
+      setVisionNotice('No objects with first-alert candid available for stamp retrieval.')
+      setVisionRunning(false)
+      return
+    }
+
+    for (const item of sample) {
+      try {
+        const res = await fetch('/api/vision-triage', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ oid: item.seed.oid, candid: item.firstAlertCandid }),
+        })
+        const json = (await res.json()) as VisionTriageResponse
+        setVisionResults((prev) => ({ ...prev, [item.seed.oid]: json }))
+        if (res.status === 429 || json.status === 'rate_limited') {
+          setVisionNotice(json.reason)
+          break
+        }
+      } catch {
+        // Ignore single failure
+      }
+      await new Promise((r) => window.setTimeout(r, 1200))
+    }
+    setVisionRunning(false)
+  }
+
+  const exportBenchmarkJson = () => {
+    const mAlert = computeVariantMetrics(evaluated, (o) => o.firstAlert)
+    const m3Days = computeVariantMetrics(evaluated, (o) => o.first3Days)
     const payload = {
-      benchmark: 'SkySieve AI Historical ZTF / ALeRCE Validation',
+      datasetVersion: datasetLabel,
       exportedAtUtc: new Date().toISOString(),
-      summary: result.summary,
-      cohortsQueried: result.cohortsQueried,
-      items: result.items.map((it) => ({
-        ...it,
-        llmExplain: llmResults[it.candidate.id] ?? null,
-      })),
+      seedList: dataset,
+      metricsFirstAlert_t0: mAlert,
+      metricsFirst3Days_t0Plus72h: m3Days,
+      evaluatedObjects: evaluated,
+      visionExperimentResults: visionResults,
     }
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `skysieve-archival-backtest-${new Date().toISOString().slice(0, 10)}.json`
+    a.download = `skysieve-benchmark-${datasetLabel}.json`
     a.click()
     URL.revokeObjectURL(url)
   }
 
-  const explainedValues = Object.values(llmResults).filter((r) => r.llmStatus === 'completed')
-  const failedLlmCount = Object.values(llmResults).filter((r) => r.llmStatus === 'error').length
-  const batchTokens = explainedValues.reduce((s, r) => s + r.usage.totalTokens, 0)
-  const batchCostUsd = explainedValues.reduce((s, r) => s + r.usage.measuredCostUsd, 0)
+  const metricsT0 = computeVariantMetrics(evaluated, (o) => o.firstAlert)
+  const metrics72h = computeVariantMetrics(evaluated, (o) => o.first3Days)
+  const activeMetrics = variantTab === 'first_alert' ? metricsT0 : metrics72h
+
+  const visionEntries = Object.values(visionResults)
+  const visionCompleted = visionEntries.filter((v) => v.status === 'completed')
+  const visionCorrect = visionCompleted.filter((v) => {
+    const item = evaluated.find((e) => e.seed.oid === v.oid)
+    if (!item) return false
+    const expectedReal = item.seed.expectedClass !== 'BOGUS_ARTIFACT'
+    return (v.prediction === 'real') === expectedReal
+  }).length
+  const visionTokens = visionCompleted.reduce((s, v) => s + v.usage.totalTokens, 0)
+  const visionPaidCost = visionCompleted.reduce((s, v) => s + v.usage.estimatedPaidCostUsd, 0)
 
   return (
     <section
@@ -216,69 +258,105 @@ export function ArchivalBacktestPanel({
     >
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
         <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#d8b4fe' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 7, fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#d8b4fe' }}>
             <FlaskConical size={15} />
-            <span>Archival Backtest · 12 Real Historical ZTF Objects (Ground-Truth Validation)</span>
+            <span>Fixed Archival Benchmark · Truncated at t0 &amp; t0+72h</span>
+            <span style={{ fontSize: 10, padding: '2px 7px', borderRadius: 999, background: '#1e293b', color: '#7dd3fc', fontFamily: 'monospace' }}>
+              {datasetLabel} (n={dataset.length})
+            </span>
           </div>
           <p style={{ margin: '4px 0 0', fontSize: 12, color: '#94a3b8' }}>
-            Fetches 3 SNIa, 3 AGN, 3 CV/Nova, and 3 Asteroid alerts directly from ALeRCE archives and evaluates SIMBAD, Gaia DR3, SkyBoT, and Skeptic rules live.
+            SNe labels: <strong>TNS / ZTF BTS Spectroscopic</strong> · AGN, CV/Nova, Bogus &amp; Asteroid labels:{' '}
+            <strong>ALeRCE classifier labels (not spectroscopic ground truth)</strong>. No full-history leakage.
           </p>
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
           <button
             type="button"
-            disabled={loading}
-            onClick={() => void runBacktest()}
+            disabled={seeding || running}
+            onClick={() => void expandTo100PerClass()}
             style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 6,
-              padding: '8px 13px',
+              padding: '7px 11px',
               borderRadius: 9,
               fontSize: 11,
-              fontWeight: 800,
-              cursor: loading ? 'wait' : 'pointer',
-              background: 'rgba(192, 132, 252, 0.2)',
-              color: '#e9d5ff',
-              border: '1px solid rgba(192, 132, 252, 0.45)',
+              fontWeight: 700,
+              background: '#1e293b',
+              color: '#cbd5e1',
+              border: '1px solid #334155',
             }}
           >
-            {loading ? <Loader2 size={13} /> : <Play size={13} />}
-            <span>{loading ? 'Running 4 Historical Cohorts...' : 'Run Archival Backtest (12 Objects)'}</span>
+            {seeding ? 'Loading 100/class...' : 'Load 100/Class Frozen Cohort'}
           </button>
 
-          {result && (
+          {!running ? (
+            <button
+              type="button"
+              onClick={() => void runFixedBacktest()}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '8px 13px',
+                borderRadius: 9,
+                fontSize: 11,
+                fontWeight: 800,
+                background: 'rgba(192, 132, 252, 0.2)',
+                color: '#e9d5ff',
+                border: '1px solid rgba(192, 132, 252, 0.45)',
+              }}
+            >
+              <Play size={13} />
+              <span>Run Benchmark ({dataset.length} Objects)</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setAbortFlag(true)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '8px 12px',
+                borderRadius: 9,
+                fontSize: 11,
+                fontWeight: 800,
+                background: 'rgba(244, 63, 94, 0.2)',
+                color: '#fecdd3',
+                border: '1px solid rgba(244, 63, 94, 0.45)',
+              }}
+            >
+              <Square size={12} />
+              <span>Stop ({progress.done}/{progress.total})</span>
+            </button>
+          )}
+
+          {evaluated.length > 0 && (
             <>
               <button
                 type="button"
-                disabled={llmRunning}
-                onClick={() => void runGeminiBatch()}
+                disabled={visionRunning}
+                onClick={() => void runVisionExperiment()}
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: 5,
-                  padding: '8px 12px',
+                  padding: '8px 11px',
                   borderRadius: 9,
                   fontSize: 11,
                   fontWeight: 800,
-                  cursor: llmRunning ? 'wait' : 'pointer',
                   background: 'rgba(52, 211, 153, 0.18)',
                   color: '#6ee7b7',
                   border: '1px solid rgba(52, 211, 153, 0.4)',
                 }}
               >
-                {llmRunning ? <Loader2 size={13} /> : <Sparkles size={13} />}
-                <span>
-                  {llmRunning
-                    ? `Explaining ${llmProgress.done}/${llmProgress.total}...`
-                    : `Explain All ${result.items.length} with Gemini`}
-                </span>
+                {visionRunning ? <Loader2 size={13} /> : <Eye size={13} />}
+                <span>{visionRunning ? 'Running Vision Stamps...' : 'Optional: Vision Stamp Experiment'}</span>
               </button>
 
               <button
                 type="button"
-                onClick={exportBacktestJson}
+                onClick={exportBenchmarkJson}
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -293,102 +371,179 @@ export function ArchivalBacktestPanel({
                 }}
               >
                 <Download size={13} />
-                <span>Export Backtest JSON</span>
+                <span>Export JSON</span>
               </button>
             </>
           )}
         </div>
       </div>
 
-      {error && (
-        <div style={{ borderRadius: 10, padding: '10px 12px', background: 'rgba(244, 63, 94, 0.14)', border: '1px solid rgba(244, 63, 94, 0.4)', color: '#fecdd3', fontSize: 12 }}>
-          <strong>Backtest error:</strong> {error}
+      {running && (
+        <div style={{ fontSize: 11, fontFamily: 'monospace', color: '#7dd3fc' }}>
+          Evaluating truncated t0 &amp; t0+72h cohorts in 2-object batches: {progress.done} / {progress.total}
         </div>
       )}
 
-      {result && (
+      {error && (
+        <div style={{ borderRadius: 10, padding: '10px 12px', background: 'rgba(244, 63, 94, 0.14)', border: '1px solid rgba(244, 63, 94, 0.4)', color: '#fecdd3', fontSize: 12 }}>
+          <strong>Benchmark error:</strong> {error}
+        </div>
+      )}
+
+      {evaluated.length > 0 && (
         <>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 10 }}>
-            <div style={{ borderRadius: 12, background: '#040711', border: '1px solid #1e293b', padding: 12 }}>
-              <div style={{ fontSize: 10, color: '#94a3b8' }}>CONFIRMED SNIa (DET + RB PASS)</div>
-              <div style={{ marginTop: 4, fontSize: 20, fontWeight: 800, color: '#34d399' }}>
-                {result.summary.snePassedRbAndDet} / {result.summary.sneTotal}
-              </div>
+          {/* Variant Switcher + Overall Precision/Recall */}
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                onClick={() => setVariantTab('first_alert')}
+                style={{
+                  padding: '6px 11px',
+                  borderRadius: 8,
+                  fontSize: 11,
+                  fontWeight: 800,
+                  background: variantTab === 'first_alert' ? '#38bdf8' : '#1e293b',
+                  color: variantTab === 'first_alert' ? '#020617' : '#cbd5e1',
+                }}
+              >
+                Variant A: First Alert (t0, 1 det)
+              </button>
+              <button
+                type="button"
+                onClick={() => setVariantTab('first_3_days')}
+                style={{
+                  padding: '6px 11px',
+                  borderRadius: 8,
+                  fontSize: 11,
+                  fontWeight: 800,
+                  background: variantTab === 'first_3_days' ? '#38bdf8' : '#1e293b',
+                  color: variantTab === 'first_3_days' ? '#020617' : '#cbd5e1',
+                }}
+              >
+                Variant B: First 3 Days (t0 + 72h)
+              </button>
             </div>
-            <div style={{ borderRadius: 12, background: '#040711', border: '1px solid #1e293b', padding: 12 }}>
-              <div style={{ fontSize: 10, color: '#94a3b8' }}>KNOWN AGN + CV MATCHED (SIMBAD/GAIA)</div>
-              <div style={{ marginTop: 4, fontSize: 20, fontWeight: 800, color: '#38bdf8' }}>
-                {result.summary.knownMatchedInSimbadOrGaia} / {result.summary.knownStarOrAgnTotal}
-              </div>
-            </div>
-            <div style={{ borderRadius: 12, background: '#040711', border: '1px solid #1e293b', padding: 12 }}>
-              <div style={{ fontSize: 10, color: '#94a3b8' }}>ASTEROIDS FLAGGED (SSO OR 1-EPOCH)</div>
-              <div style={{ marginTop: 4, fontSize: 20, fontWeight: 800, color: '#fbbf24' }}>
-                {result.summary.asteroidFlaggedOrSso} / {result.summary.asteroidTotal}
-              </div>
-            </div>
-            <div style={{ borderRadius: 12, background: '#040711', border: '1px solid #1e293b', padding: 12 }}>
-              <div style={{ fontSize: 10, color: '#94a3b8' }}>BACKTEST LLM COST (n = {explainedValues.length})</div>
-              <div style={{ marginTop: 4, fontSize: 18, fontWeight: 800, color: '#c084fc' }}>
-                {explainedValues.length > 0 ? `${batchTokens.toLocaleString()} tok · $${batchCostUsd.toFixed(5)}` : 'Not run yet'}
-              </div>
-              {failedLlmCount > 0 && (
-                <div style={{ fontSize: 10, color: '#fbbf24', marginTop: 2 }}>
-                  {failedLlmCount} skipped due to Gemini free-tier quota/rate limit (429)
-                </div>
-              )}
+
+            <div style={{ fontSize: 11, fontFamily: 'monospace', color: '#cbd5e1' }}>
+              Transient Triage (SN = positive, AGN/CV/Bogus/Asteroid = reject): Precision{' '}
+              <strong style={{ color: '#34d399' }}>{activeMetrics.precisionPct ?? 'n/a'}%</strong> · Recall{' '}
+              <strong style={{ color: '#38bdf8' }}>{activeMetrics.recallPct ?? 'n/a'}%</strong> (TP={activeMetrics.tp}, FP={activeMetrics.fp}, FN={activeMetrics.fn}, TN={activeMetrics.tn})
             </div>
           </div>
 
-          <div style={{ overflowX: 'auto' }}>
+          {/* Per-Class Breakdown */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 }}>
+            {(['SN', 'AGN', 'CV_STAR', 'BOGUS_ARTIFACT', 'ASTEROID'] as const).map((cls) => {
+              const b = activeMetrics.byClass[cls]
+              if (b.n === 0) return null
+              const isSn = cls === 'SN'
+              return (
+                <div key={cls} style={{ borderRadius: 12, background: '#040711', border: '1px solid #1e293b', padding: 10, fontSize: 11 }}>
+                  <div style={{ fontSize: 10, fontWeight: 700, color: '#94a3b8' }}>{CLASS_TITLES[cls]} (n={b.n})</div>
+                  <div style={{ marginTop: 4, fontSize: 15, fontWeight: 800, color: isSn ? '#34d399' : '#fbbf24' }}>
+                    {isSn ? `${b.triagedPositive}/${b.n} Survived Triage` : `${b.rejected}/${b.n} Correctly Rejected`}
+                  </div>
+                  <div style={{ marginTop: 3, fontSize: 10, fontFamily: 'monospace', color: '#94a3b8' }}>
+                    SIMBAD type match: {b.simbadTypeMatch} · other: {b.simbadOtherMatch} · Gaia ok: {b.gaiaOk}/{b.n} · SkyBoT ok: {b.skybotOk}/{b.n}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+
+          {/* Vision Experiment Summary */}
+          {(visionEntries.length > 0 || visionNotice) && (
+            <div style={{ borderRadius: 12, background: '#040814', border: '1px solid rgba(52, 211, 153, 0.35)', padding: 12, fontSize: 11 }}>
+              <div style={{ fontWeight: 800, color: '#6ee7b7', marginBottom: 4 }}>
+                Multimodal Vision Stamp Experiment (Science / Template / Difference Cutouts)
+              </div>
+              {visionNotice && <div style={{ color: '#fbbf24', marginBottom: 4 }}>{visionNotice}</div>}
+              <div style={{ color: '#cbd5e1' }}>
+                Completed: <strong>{visionCompleted.length}/{visionEntries.length}</strong> · Accuracy vs Cohort Labels:{' '}
+                <strong>
+                  {visionCompleted.length > 0 ? `${Math.round((visionCorrect / visionCompleted.length) * 100)}% (${visionCorrect}/${visionCompleted.length})` : 'n/a'}
+                </strong>{' '}
+                · Tokens: <strong>{visionTokens.toLocaleString()}</strong> · Est. Paid Cost:{' '}
+                <strong>${visionPaidCost.toFixed(6)}</strong> ($0.00 actual on free tier)
+              </div>
+            </div>
+          )}
+
+          {/* Per-Object Table */}
+          <div style={{ overflowX: 'auto', maxHeight: 420 }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11, textAlign: 'left' }}>
               <thead>
                 <tr style={{ borderBottom: '1px solid #1e293b', color: '#94a3b8', fontFamily: 'monospace', fontSize: 10 }}>
-                  <th style={{ padding: '7px 8px' }}>Object</th>
-                  <th style={{ padding: '7px 8px' }}>Ground Truth</th>
-                  <th style={{ padding: '7px 8px' }}>Dets / DRB</th>
-                  <th style={{ padding: '7px 8px' }}>SIMBAD (3″)</th>
-                  <th style={{ padding: '7px 8px' }}>Gaia DR3 (3″)</th>
-                  <th style={{ padding: '7px 8px' }}>SSO (MPC / SkyBoT)</th>
-                  <th style={{ padding: '7px 8px' }}>Heuristic</th>
-                  <th style={{ padding: '7px 8px' }}>Rules (P/F/NR)</th>
+                  <th style={{ padding: '6px 8px' }}>Object</th>
+                  <th style={{ padding: '6px 8px' }}>Label &amp; Source</th>
+                  <th style={{ padding: '6px 8px' }}>Window Dets / DRB</th>
+                  <th style={{ padding: '6px 8px' }}>SIMBAD (3″ &amp; otype)</th>
+                  <th style={{ padding: '6px 8px' }}>Gaia DR3 (3″)</th>
+                  <th style={{ padding: '6px 8px' }}>SkyBoT / MPC</th>
+                  <th style={{ padding: '6px 8px' }}>Decision</th>
+                  <th style={{ padding: '6px 8px' }}>Vision</th>
                 </tr>
               </thead>
               <tbody>
-                {result.items.map(({ groundTruthGroup, candidate }) => {
-                  const sim = candidate.crossMatch.simbad
-                  const gaia = candidate.crossMatch.gaia
-                  const sky = candidate.crossMatch.skybot
-                  const ssDist = candidate.ztfMetrics?.ssDistArcsec
-                  const llm = llmResults[candidate.id]
+                {evaluated.map((row) => {
+                  const v = variantTab === 'first_alert' ? row.firstAlert : row.first3Days
+                  const sim = v.candidate.crossMatch.simbad
+                  const gaia = v.candidate.crossMatch.gaia
+                  const sky = v.candidate.crossMatch.skybot
+                  const ssDist = v.candidate.ztfMetrics?.ssDistArcsec
+                  const visRes = visionResults[row.seed.oid]
+                  const simError = sim.status === 'not_run' ? sim.rawSummary : null
+                  const gaiaError = gaia.status === 'not_run' ? gaia.rawSummary : null
+                  const skyError = sky.status === 'not_run' ? sky.rawSummary : null
+
                   return (
-                    <tr key={candidate.id} style={{ borderBottom: '1px solid rgba(30,41,59,0.65)', color: '#e2e8f0' }}>
-                      <td style={{ padding: '7px 8px', fontFamily: 'monospace', fontWeight: 700 }}>
-                        <a href={candidate.evidence.explorerUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#38bdf8', display: 'inline-flex', alignItems: 'center', gap: 3, textDecoration: 'none' }}>
-                          {candidate.id} <ExternalLink size={10} />
+                    <tr key={row.seed.oid} style={{ borderBottom: '1px solid rgba(30,41,59,0.65)', color: '#e2e8f0' }}>
+                      <td style={{ padding: '6px 8px', fontFamily: 'monospace', fontWeight: 700 }}>
+                        <a href={v.candidate.evidence.explorerUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#38bdf8', display: 'inline-flex', alignItems: 'center', gap: 3, textDecoration: 'none' }}>
+                          {row.seed.oid} <ExternalLink size={10} />
                         </a>
                       </td>
-                      <td style={{ padding: '7px 8px' }}>{groundTruthGroup}</td>
-                      <td style={{ padding: '7px 8px', fontFamily: 'monospace' }}>
-                        {candidate.detections} / {candidate.ztfMetrics?.medianDrb?.toFixed(2) ?? 'n/a'}
+                      <td style={{ padding: '6px 8px' }}>
+                        <div style={{ fontWeight: 700 }}>{row.seed.labelText}{row.seed.iauId ? ` (${row.seed.iauId})` : ''}</div>
+                        <div style={{ fontSize: 9, color: row.seed.labelSource.startsWith('TNS') ? '#34d399' : '#94a3b8' }}>
+                          {row.seed.labelSource}
+                        </div>
                       </td>
-                      <td style={{ padding: '7px 8px', fontFamily: 'monospace', color: sim.status === 'match' ? '#34d399' : sim.status === 'not_run' ? '#fbbf24' : '#94a3b8' }}>
-                        {sim.status === 'match' ? sim.matches[0]?.mainId || 'match' : sim.status}
+                      <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>
+                        {v.truncatedDetections}/{v.totalDetectionsAvailable} · DRB {v.candidate.ztfMetrics?.medianDrb?.toFixed(2) ?? 'n/a'}
                       </td>
-                      <td style={{ padding: '7px 8px', fontFamily: 'monospace', color: gaia.status === 'match' ? '#34d399' : gaia.status === 'not_run' ? '#fbbf24' : '#94a3b8' }}>
-                        {gaia.status === 'match' ? `${gaia.matchCount} star` : gaia.status}
+                      <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>
+                        <span style={{ color: v.simbadTypeMatch === 'type_match' ? '#34d399' : v.simbadTypeMatch === 'other_match' ? '#38bdf8' : sim.status === 'not_run' ? '#fbbf24' : '#94a3b8' }}>
+                          {sim.status === 'match'
+                            ? `${sim.matches[0]?.mainId} [${v.simbadMatchedOtype}] (${v.simbadTypeMatch})`
+                            : sim.status}
+                        </span>
+                        {simError && <div style={{ fontSize: 9, color: '#fda4af' }}>{simError}</div>}
                       </td>
-                      <td style={{ padding: '7px 8px', fontFamily: 'monospace', color: ssDist !== null && ssDist !== undefined ? '#fbbf24' : sky.status === 'match' ? '#fbbf24' : '#94a3b8' }}>
-                        {ssDist !== null && ssDist !== undefined
-                          ? `MPC ${ssDist}" (${candidate.ztfMetrics?.ssName ?? 'SSO'})`
-                          : sky.status === 'match'
-                            ? `SkyBoT: ${sky.matches[0]?.name}`
-                            : `SkyBoT: ${sky.status}`}
+                      <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>
+                        <span style={{ color: gaia.status === 'match' ? '#34d399' : gaia.status === 'not_run' ? '#fbbf24' : '#94a3b8' }}>
+                          {gaia.status === 'match' ? `${gaia.matchCount} star` : gaia.status}
+                        </span>
+                        {gaiaError && <div style={{ fontSize: 9, color: '#fda4af' }}>{gaiaError}</div>}
                       </td>
-                      <td style={{ padding: '7px 8px', fontFamily: 'monospace' }}>{candidate.skeptic.heuristicScore}/100</td>
-                      <td style={{ padding: '7px 8px', fontFamily: 'monospace' }}>
-                        {candidate.skeptic.passedCount}P/{candidate.skeptic.flaggedCount}F/{candidate.skeptic.notRunCount}NR
-                        {llm?.llmStatus === 'completed' ? ` · ${llm.usage.totalTokens}t` : llm?.llmStatus === 'error' ? ' · 429' : ''}
+                      <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>
+                        <span>
+                          {ssDist !== null && ssDist !== undefined ? `MPC ${ssDist}"` : 'MPC none'} · {sky.status === 'match' ? sky.matches[0]?.name : sky.status}
+                        </span>
+                        {skyError && <div style={{ fontSize: 9, color: '#fda4af' }}>{skyError}</div>}
+                      </td>
+                      <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>
+                        <span style={{ color: v.triagedAsTransientCandidate ? '#34d399' : '#fbbf24', fontWeight: 700 }}>
+                          {v.triagedAsTransientCandidate ? 'CANDIDATE' : 'REJECTED'} ({v.candidate.skeptic.heuristicScore})
+                        </span>
+                      </td>
+                      <td style={{ padding: '6px 8px', fontFamily: 'monospace', fontSize: 10 }}>
+                        {visRes
+                          ? visRes.status === 'completed'
+                            ? `${visRes.prediction} (${visRes.usage.totalTokens}t)`
+                            : visRes.status
+                          : '—'}
                       </td>
                     </tr>
                   )
