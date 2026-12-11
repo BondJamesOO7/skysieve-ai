@@ -36,7 +36,11 @@ export function ArchivalBacktestPanel({
   const [error, setError] = useState<string | null>(null)
   const [result, setResult] = useState<BacktestResponse | null>(null)
   const [llmRunning, setLlmRunning] = useState(false)
-  const [llmProgress, setLlmProgress] = useState<{ done: number; total: number }>({ done: 0, total: 0 })
+  const [llmProgress, setLlmProgress] = useState<{ done: number; total: number; quotaErrors: number }>({
+    done: 0,
+    total: 0,
+    quotaErrors: 0,
+  })
   const [llmResults, setLlmResults] = useState<Record<string, ExplainResponse>>({})
 
   const runBacktest = async () => {
@@ -67,48 +71,51 @@ export function ArchivalBacktestPanel({
     if (!result || result.items.length === 0) return
     setLlmRunning(true)
     const items = result.items
-    setLlmProgress({ done: 0, total: items.length })
-
     let doneCount = 0
-    for (let i = 0; i < items.length; i += 2) {
-      const slice = items.slice(i, i + 2)
-      await Promise.all(
-        slice.map(async ({ candidate }) => {
-          const vis = computeVisibilityReport(candidate.ra, candidate.dec, candidate.motion, observer)
-          try {
-            const res = await fetch('/api/explain', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                candidate,
-                visibility: {
-                  observerLabel: vis.observer.label,
-                  latitude: vis.observer.latitude,
-                  longitude: vis.observer.longitude,
-                  targetAltNowDeg: vis.targetAltNowDeg,
-                  sunAltNowDeg: vis.sunAltNowDeg,
-                  moonAltNowDeg: vis.moonAltNowDeg,
-                  moonIlluminationPct: vis.moonIlluminationPct,
-                  moonSeparationDeg: vis.moonSeparationNowDeg,
-                  darkObservableHoursNext24h: vis.darkObservableHoursNext24h,
-                  projectedPlus12hRa: vis.plus12h.nextRaDeg,
-                  projectedPlus12hDec: vis.plus12h.nextDecDeg,
-                },
-              }),
-            })
-            const json = (await res.json()) as ExplainResponse
-            if (json.ok) {
-              setLlmResults((prev) => ({ ...prev, [candidate.id]: json }))
-              onUsageLogged(json)
-            }
-          } catch {
-            // Ignore single failure
-          } finally {
-            doneCount += 1
-            setLlmProgress({ done: doneCount, total: items.length })
+    let quotaErrs = 0
+    setLlmProgress({ done: 0, total: items.length, quotaErrors: 0 })
+
+    for (const { candidate } of items) {
+      const vis = computeVisibilityReport(candidate.ra, candidate.dec, candidate.motion, observer)
+      try {
+        const res = await fetch('/api/explain', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            candidate,
+            visibility: {
+              observerLabel: vis.observer.label,
+              latitude: vis.observer.latitude,
+              longitude: vis.observer.longitude,
+              targetAltNowDeg: vis.targetAltNowDeg,
+              sunAltNowDeg: vis.sunAltNowDeg,
+              moonAltNowDeg: vis.moonAltNowDeg,
+              moonIlluminationPct: vis.moonIlluminationPct,
+              moonSeparationDeg: vis.moonSeparationNowDeg,
+              darkObservableHoursNext24h: vis.darkObservableHoursNext24h,
+              projectedPlus12hRa: vis.plus12h.nextRaDeg,
+              projectedPlus12hDec: vis.plus12h.nextDecDeg,
+            },
+          }),
+        })
+        const json = (await res.json()) as ExplainResponse
+        if (json.ok) {
+          setLlmResults((prev) => ({ ...prev, [candidate.id]: json }))
+          if (json.llmStatus === 'completed') {
+            onUsageLogged(json)
+          } else if (json.llmStatus === 'error') {
+            quotaErrs += 1
           }
-        }),
-      )
+        }
+      } catch {
+        quotaErrs += 1
+      } finally {
+        doneCount += 1
+        setLlmProgress({ done: doneCount, total: items.length, quotaErrors: quotaErrs })
+      }
+      if (doneCount < items.length) {
+        await new Promise((r) => window.setTimeout(r, 2000))
+      }
     }
     setLlmRunning(false)
   }
@@ -135,6 +142,7 @@ export function ArchivalBacktestPanel({
   }
 
   const explainedValues = Object.values(llmResults).filter((r) => r.llmStatus === 'completed')
+  const failedLlmCount = Object.values(llmResults).filter((r) => r.llmStatus === 'error').length
   const batchTokens = explainedValues.reduce((s, r) => s + r.usage.totalTokens, 0)
   const batchCostUsd = explainedValues.reduce((s, r) => s + r.usage.measuredCostUsd, 0)
 
@@ -268,6 +276,11 @@ export function ArchivalBacktestPanel({
               <div style={{ marginTop: 4, fontSize: 18, fontWeight: 800, color: '#c084fc' }}>
                 {explainedValues.length > 0 ? `${batchTokens.toLocaleString()} tok · $${batchCostUsd.toFixed(5)}` : 'Not run yet'}
               </div>
+              {failedLlmCount > 0 && (
+                <div style={{ fontSize: 10, color: '#fbbf24', marginTop: 2 }}>
+                  {failedLlmCount} skipped due to Gemini free-tier quota/rate limit (429)
+                </div>
+              )}
             </div>
           </div>
 
@@ -319,7 +332,7 @@ export function ArchivalBacktestPanel({
                       <td style={{ padding: '7px 8px', fontFamily: 'monospace' }}>{candidate.skeptic.heuristicScore}/100</td>
                       <td style={{ padding: '7px 8px', fontFamily: 'monospace' }}>
                         {candidate.skeptic.passedCount}P/{candidate.skeptic.flaggedCount}F/{candidate.skeptic.notRunCount}NR
-                        {llm?.llmStatus === 'completed' ? ` · ${llm.usage.totalTokens}t` : ''}
+                        {llm?.llmStatus === 'completed' ? ` · ${llm.usage.totalTokens}t` : llm?.llmStatus === 'error' ? ' · 429' : ''}
                       </td>
                     </tr>
                   )
