@@ -114,7 +114,7 @@ async function fetchTextTimeout(url: string, timeoutMs = 4500): Promise<string |
   }
 }
 
-async function fetchJsonTimeout<T>(url: string, timeoutMs = 3500): Promise<T | null> {
+async function fetchJsonTimeout<T>(url: string, timeoutMs = 3200): Promise<{ ok: boolean; status: number | null; data: T | null }> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
@@ -122,10 +122,10 @@ async function fetchJsonTimeout<T>(url: string, timeoutMs = 3500): Promise<T | n
       signal: controller.signal,
       headers: { 'User-Agent': 'SkySieve-AI/0.4-Backtest' },
     })
-    if (!res.ok) return null
-    return (await res.json()) as T
+    if (!res.ok) return { ok: false, status: res.status, data: null }
+    return { ok: true, status: res.status, data: (await res.json()) as T }
   } catch {
-    return null
+    return { ok: false, status: null, data: null }
   } finally {
     clearTimeout(timer)
   }
@@ -133,7 +133,7 @@ async function fetchJsonTimeout<T>(url: string, timeoutMs = 3500): Promise<T | n
 
 async function buildSeedCohort(perClass: number): Promise<BenchmarkSeedItem[]> {
   const target = Math.min(100, Math.max(5, perClass))
-  const [btsCsv, agnJson, cvJson, bogusJson, astJson] = await Promise.all([
+  const [btsCsv, agnRes, cvRes, bogusRes, astRes] = await Promise.all([
     fetchTextTimeout('https://sites.astro.caltech.edu/ztf/bts/explorer.php?format=csv', 5000),
     fetchJsonTimeout<{ items?: ALeRCEObjectRow[] }>(
       `https://api.alerce.online/ztf/v1/objects/?classifier=lc_classifier&class=AGN&ndet=20&firstmjd=59945&page=1&page_size=${target}`,
@@ -197,10 +197,10 @@ async function buildSeedCohort(perClass: number): Promise<BenchmarkSeedItem[]> {
     }
   }
 
-  pushAlerce(agnJson?.items, 'AGN', 'AGN', 'ALeRCE lc_classifier (classifier label, not ground truth)')
-  pushAlerce(cvJson?.items, 'CV_STAR', 'CV/Nova', 'ALeRCE lc_classifier (classifier label, not ground truth)')
-  pushAlerce(bogusJson?.items, 'BOGUS_ARTIFACT', 'Bogus Artifact', 'ALeRCE stamp_classifier (classifier label, not ground truth)')
-  pushAlerce(astJson?.items, 'ASTEROID', 'Asteroid', 'ALeRCE stamp_classifier (classifier label, not ground truth)')
+  pushAlerce(agnRes.data?.items, 'AGN', 'AGN', 'ALeRCE lc_classifier (classifier label, not ground truth)')
+  pushAlerce(cvRes.data?.items, 'CV_STAR', 'CV/Nova', 'ALeRCE lc_classifier (classifier label, not ground truth)')
+  pushAlerce(bogusRes.data?.items, 'BOGUS_ARTIFACT', 'Bogus Artifact', 'ALeRCE stamp_classifier (classifier label, not ground truth)')
+  pushAlerce(astRes.data?.items, 'ASTEROID', 'Asteroid', 'ALeRCE stamp_classifier (classifier label, not ground truth)')
 
   return out
 }
@@ -353,16 +353,24 @@ export default async function handler(req: any, res: any) {
       return res.status(400).json({ ok: false, error: 'No benchmark items provided' })
     }
 
+    const skipped: Array<{ oid: string; reason: string }> = []
     const detPayloads = await Promise.all(
       slice.map(async (seed) => {
         const detUrl = `https://api.alerce.online/ztf/v1/objects/${encodeURIComponent(seed.oid)}/detections`
-        const raw = await fetchJsonTimeout<unknown>(detUrl, 3500)
-        const sorted = Array.isArray(raw)
-          ? (raw as ALeRCEDetectionRow[])
+        const resDet = await fetchJsonTimeout<unknown>(detUrl, 3200)
+        if (!resDet.ok) {
+          skipped.push({ oid: seed.oid, reason: resDet.status ? `ALeRCE HTTP ${resDet.status}` : 'ALeRCE timeout (>3.2s)' })
+          return null
+        }
+        const sorted = Array.isArray(resDet.data)
+          ? (resDet.data as ALeRCEDetectionRow[])
               .filter((d) => typeof d.mjd === 'number' && typeof d.magpsf === 'number' && typeof d.ra === 'number' && typeof d.dec === 'number')
               .sort((a, b) => a.mjd! - b.mjd!)
           : []
-        if (sorted.length === 0) return null
+        if (sorted.length === 0) {
+          skipped.push({ oid: seed.oid, reason: '0 valid detections with mjd/magpsf/ra/dec' })
+          return null
+        }
         const first = sorted[0]
         const firstEpochIso = new Date((first.mjd! - 40587) * 86400 * 1000).toISOString().slice(0, 19) + 'Z'
         return {
@@ -377,10 +385,13 @@ export default async function handler(req: any, res: any) {
     )
 
     const valid = detPayloads.filter((x): x is NonNullable<typeof x> => x !== null)
-    const crossMatchMap = await runBatchCrossMatch(
-      valid.map((v) => ({ id: v.seed.oid, ra: v.firstRa, dec: v.firstDec, epochIso: v.firstEpochIso })),
-      { maxBudgetMs: 4800, concurrency: 2, spacingMs: 40, timeoutMs: 4500 },
-    )
+    const crossMatchMap =
+      valid.length > 0
+        ? await runBatchCrossMatch(
+            valid.map((v) => ({ id: v.seed.oid, ra: v.firstRa, dec: v.firstDec, epochIso: v.firstEpochIso })),
+            { maxBudgetMs: 3200, concurrency: 2, spacingMs: 30, timeoutMs: 3000 },
+          )
+        : new Map()
 
     const evaluated: BacktestEvaluatedObject[] = valid.map((v) => {
       const crossMatch = crossMatchMap.get(v.seed.oid)!
@@ -419,6 +430,7 @@ export default async function handler(req: any, res: any) {
       ok: true,
       evaluatedAtUtc: new Date().toISOString(),
       evaluated,
+      skipped,
     })
   } catch (err) {
     return res.status(500).json({
