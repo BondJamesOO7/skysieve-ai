@@ -27,8 +27,8 @@ interface CacheEntry {
 const crossMatchCache = new Map<string, CacheEntry>()
 
 const GAIA_MIRRORS = [
-  'https://gea.esac.esa.int/tap-server/tap/sync',
   'https://gaia.ari.uni-heidelberg.de/tap/sync',
+  'https://gea.esac.esa.int/tap-server/tap/sync',
 ] as const
 
 function haversineArcsec(ra1Deg: number, dec1Deg: number, ra2Deg: number, dec2Deg: number): number {
@@ -67,7 +67,8 @@ export function buildGaiaUrls(ra: number, dec: number, mirrorIdx = 0) {
   const raStr = ra.toFixed(6)
   const decStr = dec.toFixed(6)
   const radStr = STAR_RADIUS_DEG.toFixed(9)
-  const adql = `SELECT TOP 5 source_id, ra, dec, phot_g_mean_mag, parallax, pmra, pmdec FROM gaiadr3.gaia_source WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', ${raStr}, ${decStr}, ${radStr}))`
+  // POINT(ra, dec) without 'ICRS' works on both Heidelberg GAVO DaCHS and ESA TAP
+  const adql = `SELECT TOP 5 source_id, ra, dec, phot_g_mean_mag, parallax, pmra, pmdec FROM gaiadr3.gaia_source WHERE 1 = CONTAINS(POINT(ra, dec), CIRCLE(${raStr}, ${decStr}, ${radStr}))`
   const queryUrl = `${endpoint}?REQUEST=doQuery&LANG=ADQL&FORMAT=json&QUERY=${encodeURIComponent(adql)}`
   return { queryUrl, browserUrl: queryUrl }
 }
