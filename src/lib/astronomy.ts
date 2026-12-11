@@ -19,6 +19,7 @@ export const DEFAULT_OBSERVATORY: ObserverLocation = {
 
 export interface Plus12hProjection {
   available: boolean
+  methodLabel: 'Linear extrapolation' | 'Stationary' | 'Unavailable'
   nextRaDeg: number | null
   nextDecDeg: number | null
   dRaDeg12h: number | null
@@ -81,6 +82,7 @@ export function computePlus12hPosition(
   if (!motion.available || motion.dRaArcsecMin === null || motion.dDecArcsecMin === null) {
     return {
       available: false,
+      methodLabel: 'Unavailable',
       nextRaDeg: null,
       nextDecDeg: null,
       dRaDeg12h: null,
@@ -92,6 +94,7 @@ export function computePlus12hPosition(
   if (motion.dRaArcsecMin === 0 && motion.dDecArcsecMin === 0) {
     return {
       available: true,
+      methodLabel: 'Stationary',
       nextRaDeg: Number(raDeg.toFixed(5)),
       nextDecDeg: Number(decDeg.toFixed(5)),
       dRaDeg12h: 0,
@@ -110,11 +113,12 @@ export function computePlus12hPosition(
 
   return {
     available: true,
+    methodLabel: 'Linear extrapolation',
     nextRaDeg,
     nextDecDeg,
     dRaDeg12h: Number(dRaDeg12h.toFixed(4)),
     dDecDeg12h: Number(dDecDeg12h.toFixed(4)),
-    formulaExplanation: `ΔRA = (${motion.dRaArcsecMin}"/min × 720 min) / (3600 × cos(${decDeg.toFixed(2)}°)) = ${dRaDeg12h >= 0 ? '+' : ''}${dRaDeg12h.toFixed(4)}°; ΔDec = (${motion.dDecArcsecMin}"/min × 720 min) / 3600 = ${dDecDeg12h >= 0 ? '+' : ''}${dDecDeg12h.toFixed(4)}°`,
+    formulaExplanation: `Linear extrapolation (no +12h uncertainty propagation): ΔRA = (${motion.dRaArcsecMin}"/min × 720 min) / (3600 × cos(${decDeg.toFixed(2)}°)) = ${dRaDeg12h >= 0 ? '+' : ''}${dRaDeg12h.toFixed(4)}°; ΔDec = (${motion.dDecArcsecMin}"/min × 720 min) / 3600 = ${dDecDeg12h >= 0 ? '+' : ''}${dDecDeg12h.toFixed(4)}°`,
   }
 }
 
@@ -211,7 +215,7 @@ export function computeVisibilityReport(
       `Topocentric Alt/Az computed via Horizon(t, Observer(${loc.latitude.toFixed(4)}°, ${loc.longitude.toFixed(4)}°, ${loc.elevationM}m), ra_h, dec_deg, 'normal').`,
       `Sun & Moon apparent coordinates from Equator(Body.Sun/Moon, t, observer, true, true); lunar phase from Illumination(Body.Moon, t); target-Moon separation from AngleBetween().`,
       `24h observability counts 30-min steps where Target Alt >= 20.0° and Sun Alt <= -12.0° (nautical/astronomical darkness).`,
-      `+12h motion: ${plus12h.formulaExplanation}`,
+      `+12h (${plus12h.methodLabel}): ${plus12h.formulaExplanation}`,
     ],
   }
 }
