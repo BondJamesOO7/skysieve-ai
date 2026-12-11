@@ -4,12 +4,16 @@ import type {
   ScoutEvidence,
   SkepticEvaluation,
   SkepticRuleResult,
-} from './types'
+} from './types.js'
+
+const DEFAULT_LIMITING_MAG = 20.5
 
 export interface SkepticInput {
   id: string
   archive: ArchiveSource
   detections: number
+  apparentMagnitude: number | null
+  apparentMagnitudeBand: string | null
   scoutMetrics: {
     arcHours: number | null
     rmsNArcsec: number | null
@@ -25,6 +29,9 @@ export interface SkepticInput {
     positiveDiffFraction: number | null
     astrometricScatterArcsec: number | null
     detectionsFetched: boolean
+    ssDistArcsec: number | null
+    ssName: string | null
+    ssMag: number | null
   } | null
   crossMatch: CrossMatchBundle
   evidence: ScoutEvidence
@@ -33,6 +40,7 @@ export interface SkepticInput {
 export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
   const rules: SkepticRuleResult[] = []
 
+  // Rule 1: Detection count
   const minDet = input.archive === 'NASA JPL Scout' ? 4 : 3
   const detPassed = input.detections >= minDet
   rules.push({
@@ -50,6 +58,7 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
         : input.evidence.detectionsApiUrl || input.evidence.explorerUrl,
   })
 
+  // Rule 2: ALeRCE Real/Bogus score
   if (input.archive === 'ZTF / ALeRCE') {
     const rbVal = input.ztfMetrics?.medianDrb ?? input.ztfMetrics?.medianRb ?? null
     const scoreKind = input.ztfMetrics?.medianDrb !== null && input.ztfMetrics?.medianDrb !== undefined ? 'DRB' : 'RB'
@@ -89,6 +98,7 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
     })
   }
 
+  // Rule 3: Motion / astrometric consistency
   if (input.archive === 'NASA JPL Scout') {
     const rms = input.scoutMetrics?.rmsNArcsec ?? null
     const arc = input.scoutMetrics?.arcHours ?? null
@@ -149,8 +159,19 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
     }
   }
 
-  const { simbad, gaia } = input.crossMatch
-  if (simbad.status === 'not_run' || gaia.status === 'not_run') {
+  // Rule 4: Stationary catalog coincidence (N/A for Scout fast movers)
+  const { simbad, gaia, skybot } = input.crossMatch
+  if (input.archive === 'NASA JPL Scout' || simbad.status === 'not_applicable' || gaia.status === 'not_applicable') {
+    rules.push({
+      id: 'catalog_coincidence',
+      label: 'Stationary Star Check (SIMBAD & Gaia DR3)',
+      status: 'N/A',
+      value: 'N/A (moving NEOCP object)',
+      threshold: 'Stationary transients only',
+      detail: 'Not applicable: moving Solar System tracklets do not match stationary background star catalogs.',
+      evidenceUrl: input.evidence.explorerUrl,
+    })
+  } else if (simbad.status === 'not_run' || gaia.status === 'not_run') {
     const notRunNames = [
       simbad.status === 'not_run' ? `SIMBAD (${simbad.reason ?? 'not_run'})` : null,
       gaia.status === 'not_run' ? `Gaia DR3 (${gaia.reason ?? 'not_run'})` : null,
@@ -159,11 +180,11 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
       .join(', ')
     rules.push({
       id: 'catalog_coincidence',
-      label: 'Known Object Within 3″ (SIMBAD & Gaia DR3)',
+      label: 'Stationary Star Check (SIMBAD & Gaia DR3)',
       status: 'NOT_RUN',
       value: `not run: ${notRunNames}`,
       threshold: '0 matches in 3.0" cone',
-      detail: `Catalog cone search incomplete (${notRunNames}). Run Cross-Match on demand to verify.`,
+      detail: `Catalog cone search incomplete (${notRunNames}).`,
       evidenceUrl: simbad.status === 'not_run' ? simbad.queryUrl : gaia.queryUrl,
     })
   } else if (simbad.status === 'match' || gaia.status === 'match') {
@@ -172,7 +193,7 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
     if (gaia.matches[0]) found.push(`Gaia DR3 ${gaia.matches[0].sourceId} (${gaia.matches[0].sepArcsec}")`)
     rules.push({
       id: 'catalog_coincidence',
-      label: 'Known Object Within 3″ (SIMBAD & Gaia DR3)',
+      label: 'Stationary Star Check (SIMBAD & Gaia DR3)',
       status: 'FLAG',
       value: found.join(' · '),
       threshold: '0 matches in 3.0" cone',
@@ -182,18 +203,121 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
   } else {
     rules.push({
       id: 'catalog_coincidence',
-      label: 'Known Object Within 3″ (SIMBAD & Gaia DR3)',
+      label: 'Stationary Star Check (SIMBAD & Gaia DR3)',
       status: 'PASS',
       value: '0 SIMBAD · 0 Gaia DR3',
       threshold: '0 matches in 3.0" cone',
-      detail: 'Both SIMBAD and Gaia DR3 3.0" TAP cone searches completed with 0 coincident sources.',
+      detail: 'Both SIMBAD and Gaia DR3 3.0" cone searches completed with 0 coincident sources.',
       evidenceUrl: simbad.browserUrl,
+    })
+  }
+
+  // Rule 5: Known Solar System object check (ALeRCE MPC ssdistnr + SkyBoT 30")
+  if (input.archive === 'NASA JPL Scout') {
+    rules.push({
+      id: 'solar_system_match',
+      label: 'Known Solar System Object (ALeRCE MPC + SkyBoT)',
+      status: 'N/A',
+      value: 'N/A (NEOCP unconfirmed)',
+      threshold: 'ZTF alerts only',
+      detail: 'Scout tracklets are already unconfirmed MPC NEOCP objects.',
+      evidenceUrl: input.evidence.explorerUrl,
+    })
+  } else {
+    const ssDist = input.ztfMetrics?.ssDistArcsec ?? null
+    const ssName = input.ztfMetrics?.ssName ?? null
+    const alerceHasSso = ssDist !== null && ssDist >= 0 && ssDist <= 30 && ssName && ssName !== 'null'
+    const skybotHasSso = skybot.status === 'match'
+
+    if (alerceHasSso || skybotHasSso) {
+      const parts: string[] = []
+      if (alerceHasSso) parts.push(`ALeRCE MPC: ${ssName} (${ssDist.toFixed(2)}")`)
+      if (skybotHasSso && skybot.matches[0]) parts.push(`SkyBoT: ${skybot.matches[0].name} (${skybot.matches[0].sepArcsec}")`)
+      rules.push({
+        id: 'solar_system_match',
+        label: 'Known Solar System Object (ALeRCE MPC + SkyBoT)',
+        status: 'FLAG',
+        value: parts.join(' · '),
+        threshold: 'No known SSO in 30"',
+        detail: `Likely known Solar System body: ${parts.join('; ')}.`,
+        evidenceUrl: skybot.queryUrl,
+      })
+    } else if (skybot.status === 'not_run' && !input.ztfMetrics?.detectionsFetched) {
+      rules.push({
+        id: 'solar_system_match',
+        label: 'Known Solar System Object (ALeRCE MPC + SkyBoT)',
+        status: 'NOT_RUN',
+        value: `not run (${skybot.reason ?? 'skybot_not_run'})`,
+        threshold: 'No known SSO in 30"',
+        detail: 'Neither ALeRCE MPC ssdistnr nor SkyBoT could be verified.',
+        evidenceUrl: skybot.queryUrl,
+      })
+    } else {
+      const alerceText = input.ztfMetrics?.detectionsFetched ? 'ALeRCE MPC: none' : 'ALeRCE MPC: n/a'
+      const skybotText = skybot.status === 'no_match' ? 'SkyBoT 30": 0' : `SkyBoT: ${skybot.reason ?? 'not_run'}`
+      rules.push({
+        id: 'solar_system_match',
+        label: 'Known Solar System Object (ALeRCE MPC + SkyBoT)',
+        status: 'PASS',
+        value: `${alerceText} · ${skybotText}`,
+        threshold: 'No known SSO in 30"',
+        detail: 'No known Solar System asteroid matched in ALeRCE MPC cross-match or SkyBoT.',
+        evidenceUrl: skybot.queryUrl,
+      })
+    }
+  }
+
+  // Rule 6: Apparent magnitude & plausibility check
+  const mag = input.apparentMagnitude
+  const bandLabel = input.apparentMagnitudeBand || 'mag'
+  if (mag === null) {
+    rules.push({
+      id: 'magnitude_plausibility',
+      label: `Apparent Magnitude & Limit (${bandLabel} <= ${DEFAULT_LIMITING_MAG})`,
+      status: 'NOT_RUN',
+      value: 'magnitude unavailable',
+      threshold: `<= ${DEFAULT_LIMITING_MAG} mag`,
+      detail: 'No apparent magnitude returned by upstream feed.',
+      evidenceUrl: input.evidence.apiSummaryUrl,
+    })
+  } else if (mag > 22 && input.detections >= 10) {
+    rules.push({
+      id: 'magnitude_plausibility',
+      label: `Apparent Magnitude & Limit (${bandLabel} <= ${DEFAULT_LIMITING_MAG})`,
+      status: 'FLAG',
+      value: `${bandLabel}=${mag.toFixed(1)} with ${input.detections} obs`,
+      threshold: `<= ${DEFAULT_LIMITING_MAG} mag (implausible > 22 with >=10 obs)`,
+      detail: `Predicted current V=${mag.toFixed(1)} is too faint for typical follow-up and implausible to sustain across ${input.detections} obs (likely faded since discovery or extreme ephemeris extrapolation).`,
+      evidenceUrl: input.evidence.apiEphemerisUrl || input.evidence.apiSummaryUrl,
+    })
+  } else if (mag > DEFAULT_LIMITING_MAG) {
+    rules.push({
+      id: 'magnitude_plausibility',
+      label: `Apparent Magnitude & Limit (${bandLabel} <= ${DEFAULT_LIMITING_MAG})`,
+      status: 'FLAG',
+      value: `${bandLabel}=${mag.toFixed(2)} mag`,
+      threshold: `<= ${DEFAULT_LIMITING_MAG} mag`,
+      detail: `Fainter than ${DEFAULT_LIMITING_MAG} mag limiting threshold; requires larger aperture (>1m) telescope.`,
+      evidenceUrl: input.evidence.apiSummaryUrl,
+    })
+  } else {
+    rules.push({
+      id: 'magnitude_plausibility',
+      label: `Apparent Magnitude & Limit (${bandLabel} <= ${DEFAULT_LIMITING_MAG})`,
+      status: 'PASS',
+      value: `${bandLabel}=${mag.toFixed(2)} mag`,
+      threshold: `<= ${DEFAULT_LIMITING_MAG} mag`,
+      detail: `Within <= ${DEFAULT_LIMITING_MAG} mag observable range for small/amateur telescopes.`,
+      evidenceUrl: input.evidence.apiSummaryUrl,
     })
   }
 
   const passedCount = rules.filter((r) => r.status === 'PASS').length
   const flaggedCount = rules.filter((r) => r.status === 'FLAG').length
   const notRunCount = rules.filter((r) => r.status === 'NOT_RUN').length
+  const notApplicableCount = rules.filter((r) => r.status === 'N/A').length
+
+  const magAdj = mag === null ? 0 : mag <= DEFAULT_LIMITING_MAG ? 8 : mag <= 22 ? 0 : -22
 
   let heuristicScore = 40
   let heuristicFormula = ''
@@ -201,28 +325,22 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
     const neo = input.scoutMetrics?.neoScore ?? 50
     const pha = input.scoutMetrics?.phaScore ?? 0
     const detBonus = detPassed ? 8 : -8
-    const catAdj =
-      simbad.status === 'match' || gaia.status === 'match'
-        ? -12
-        : simbad.status === 'no_match' && gaia.status === 'no_match'
-          ? 6
-          : 0
-    heuristicScore = Math.max(0, Math.min(100, Math.round(0.65 * neo + 0.25 * pha + detBonus + catAdj)))
-    heuristicFormula = `clamp(0..100, round(0.65 * neoScore(${neo}) + 0.25 * phaScore(${pha}) + detBonus(${detBonus}) + catalogAdj(${catAdj})))`
+    heuristicScore = Math.max(0, Math.min(100, Math.round(0.65 * neo + 0.20 * pha + detBonus + magAdj)))
+    heuristicFormula = `clamp(0..100, round(0.65*neo(${neo}) + 0.20*pha(${pha}) + det(${detBonus}) + magAdj(${magAdj})))`
   } else {
     const rb = input.ztfMetrics?.medianDrb ?? input.ztfMetrics?.medianRb ?? 0.5
     const rfProb = input.ztfMetrics?.rfProb ?? 0.5
-    const noveltyTerm = Math.round((1 - rfProb) * 35)
-    const rbTerm = Math.round(rb * 35)
+    const noveltyTerm = Math.round((1 - rfProb) * 30)
+    const rbTerm = Math.round(rb * 30)
     const detTerm = Math.min(15, input.detections * 2)
     const catAdj =
-      simbad.status === 'match' || gaia.status === 'match'
-        ? -12
+      simbad.status === 'match' || gaia.status === 'match' || skybot.status === 'match'
+        ? -14
         : simbad.status === 'no_match' && gaia.status === 'no_match'
-          ? 12
+          ? 10
           : 0
-    heuristicScore = Math.max(0, Math.min(100, 15 + noveltyTerm + rbTerm + detTerm + catAdj))
-    heuristicFormula = `clamp(0..100, 15 + round((1 - rfProb(${rfProb.toFixed(2)})) * 35) + round(rb(${rb.toFixed(2)}) * 35) + min(15, ndet(${input.detections}) * 2) + catalogAdj(${catAdj}))`
+    heuristicScore = Math.max(0, Math.min(100, 10 + noveltyTerm + rbTerm + detTerm + catAdj + magAdj))
+    heuristicFormula = `clamp(0..100, 10 + (1-rf(${rfProb.toFixed(2)}))*30 + rb(${rb.toFixed(2)})*30 + min(15,ndet*2)(${detTerm}) + cat(${catAdj}) + magAdj(${magAdj}))`
   }
 
   const priority: 'HIGH' | 'MEDIUM' | 'LOW' =
@@ -233,6 +351,7 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
     passedCount,
     flaggedCount,
     notRunCount,
+    notApplicableCount,
     heuristicScore,
     heuristicFormula,
     priority,
