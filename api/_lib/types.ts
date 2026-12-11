@@ -1,6 +1,12 @@
 export type ArchiveSource = 'ZTF / ALeRCE' | 'NASA JPL Scout'
 
-export type CatalogQueryStatus = 'match' | 'no_match' | 'not_run'
+export type CatalogQueryStatus = 'match' | 'no_match' | 'not_run' | 'not_applicable'
+
+export interface QueryAttemptLog {
+  url: string
+  httpStatus: number | null
+  detail: string
+}
 
 export interface SimbadMatch {
   mainId: string
@@ -21,8 +27,16 @@ export interface GaiaMatch {
   sepArcsec: number
 }
 
+export interface SkybotMatch {
+  name: string
+  className: string
+  mv: number | null
+  errArcsec: number | null
+  sepArcsec: number
+}
+
 export interface CatalogQueryResult<TMatch> {
-  catalog: 'SIMBAD' | 'Gaia DR3'
+  catalog: 'SIMBAD' | 'Gaia DR3' | 'SkyBoT'
   status: CatalogQueryStatus
   reason?: string
   radiusArcsec: number
@@ -32,11 +46,13 @@ export interface CatalogQueryResult<TMatch> {
   matchCount: number
   matches: TMatch[]
   rawSummary: string
+  attempts: QueryAttemptLog[]
 }
 
 export interface CrossMatchBundle {
   simbad: CatalogQueryResult<SimbadMatch>
   gaia: CatalogQueryResult<GaiaMatch>
+  skybot: CatalogQueryResult<SkybotMatch>
 }
 
 export interface LightCurvePoint {
@@ -62,7 +78,13 @@ export interface MotionTelemetry {
 export type SkepticRuleStatus = 'PASS' | 'FLAG' | 'NOT_RUN' | 'N/A'
 
 export interface SkepticRuleResult {
-  id: 'detection_count' | 'real_bogus_score' | 'motion_arc_consistency' | 'catalog_coincidence'
+  id:
+    | 'detection_count'
+    | 'real_bogus_score'
+    | 'motion_arc_consistency'
+    | 'catalog_coincidence'
+    | 'solar_system_match'
+    | 'magnitude_plausibility'
   label: string
   status: SkepticRuleStatus
   value: string
@@ -76,6 +98,7 @@ export interface SkepticEvaluation {
   passedCount: number
   flaggedCount: number
   notRunCount: number
+  notApplicableCount: number
   heuristicScore: number
   heuristicFormula: string
   priority: 'HIGH' | 'MEDIUM' | 'LOW'
@@ -118,6 +141,9 @@ export interface SkyCandidate {
     positiveDiffFraction: number | null
     astrometricScatterArcsec: number | null
     detectionsFetched: boolean
+    ssDistArcsec: number | null
+    ssName: string | null
+    ssMag: number | null
   } | null
   lightCurve: LightCurvePoint[]
   motion: MotionTelemetry
@@ -133,7 +159,10 @@ export interface MeasuredTokenStats {
   totalTokens: number
   measuredCostUsd: number
   objectsExplained: number
-  avgCostPer1kObjectsUsd: number | null
+  avgCostPer1kExplainedUsd: number | null
+  lastProvider: string | null
+  lastModel: string | null
+  pricingBasis: string | null
 }
 
 export interface ScanResponse {
@@ -143,8 +172,9 @@ export interface ScanResponse {
   batchStats: {
     objectsScanned: number
     highPriorityHeuristic: number
-    noCrossMatchCount: number
-    crossMatchIncompleteCount: number
+    noCatalogMatchZtfCount: number
+    crossMatchRanCount: number
+    crossMatchUnavailableCount: number
     measuredTokensInSweep: number
     measuredCostInSweepUsd: number
   }
