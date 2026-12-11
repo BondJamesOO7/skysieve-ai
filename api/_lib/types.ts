@@ -184,7 +184,8 @@ export interface ScanResponse {
 export interface ExplainResponse {
   ok: boolean
   candidateId: string
-  llmStatus: 'completed' | 'not_configured' | 'error'
+  llmStatus: 'completed' | 'not_configured' | 'error' | 'rate_limited'
+  cached?: boolean
   provider: string | null
   model: string | null
   errorMessage?: string
@@ -195,6 +196,64 @@ export interface ExplainResponse {
     completionTokens: number
     totalTokens: number
     measuredCostUsd: number
+    pricingBasis: string
+  }
+}
+
+export type BenchmarkClass = 'SN' | 'AGN' | 'CV_STAR' | 'BOGUS_ARTIFACT' | 'ASTEROID'
+
+export type BenchmarkLabelSource =
+  | 'TNS / ZTF BTS Spectroscopic'
+  | 'ALeRCE lc_classifier (classifier label, not ground truth)'
+  | 'ALeRCE stamp_classifier (classifier label, not ground truth)'
+
+export interface BenchmarkSeedItem {
+  oid: string
+  expectedClass: BenchmarkClass
+  labelText: string
+  labelSource: BenchmarkLabelSource
+  iauId?: string | null
+}
+
+export type SimbadTypeMatchStatus = 'type_match' | 'other_match' | 'no_match' | 'not_run' | 'not_applicable'
+
+export interface BacktestVariantEval {
+  variant: 'first_alert' | 'first_3_days'
+  truncatedDetections: number
+  totalDetectionsAvailable: number
+  triagedAsTransientCandidate: boolean
+  simbadTypeMatch: SimbadTypeMatchStatus
+  simbadMatchedOtype: string | null
+  candidate: SkyCandidate
+}
+
+export interface BacktestEvaluatedObject {
+  seed: BenchmarkSeedItem
+  firstAlertCandid: string | null
+  firstAlertIso: string | null
+  firstAlert: BacktestVariantEval
+  first3Days: BacktestVariantEval
+}
+
+export interface VisionTriageResponse {
+  ok: boolean
+  oid: string
+  candid: string
+  status: 'completed' | 'stamp_unavailable' | 'not_configured' | 'rate_limited' | 'error'
+  prediction: 'real' | 'artifact' | null
+  confidence: 'high' | 'medium' | 'low' | null
+  reason: string
+  model: string | null
+  stampUrls: {
+    science: string
+    template: string
+    difference: string
+  }
+  usage: {
+    promptTokens: number
+    completionTokens: number
+    totalTokens: number
+    estimatedPaidCostUsd: number
     pricingBasis: string
   }
 }
