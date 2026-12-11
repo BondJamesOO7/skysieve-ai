@@ -143,31 +143,36 @@ export function ArchivalBacktestPanel({
 
     let doneCount = 0
     let failedCount = 0
-    // 1 object per Vercel invocation (< 8.5s guaranteed under Hobby 10s limit)
+
     for (let i = 0; i < dataset.length; i += 1) {
       if (abortFlag) break
       const slice = [dataset[i]]
-      try {
-        const res = await fetch('/api/backtest', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ items: slice }),
-        })
-        if (res.ok) {
-          const json = (await res.json()) as { ok: boolean; evaluated?: BacktestEvaluatedObject[] }
-          if (json.ok && Array.isArray(json.evaluated) && json.evaluated.length > 0) {
-            setEvaluated((prev) => [...prev, ...json.evaluated!])
-          } else {
-            failedCount += 1
+      let succeeded = false
+      for (let attempt = 0; attempt < 2 && !succeeded; attempt++) {
+        try {
+          const res = await fetch('/api/backtest', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ items: slice }),
+          })
+          if (res.ok) {
+            const json = (await res.json()) as { ok: boolean; evaluated?: BacktestEvaluatedObject[] }
+            if (json.ok && Array.isArray(json.evaluated) && json.evaluated.length > 0) {
+              setEvaluated((prev) => [...prev, ...json.evaluated!])
+              succeeded = true
+            }
           }
-        } else {
-          failedCount += 1
+        } catch {
+          // Retry once
         }
-      } catch {
-        failedCount += 1
+        if (!succeeded && attempt === 0) {
+          await new Promise((r) => window.setTimeout(r, 400))
+        }
       }
+      if (!succeeded) failedCount += 1
       doneCount += 1
       setProgress({ done: doneCount, total: dataset.length, failed: failedCount })
+      await new Promise((r) => window.setTimeout(r, 250))
     }
     setRunning(false)
   }
