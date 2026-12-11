@@ -93,21 +93,23 @@ function computeScatterArcsec(rows: ALeRCEDetectionRow[]): number | null {
   return Number(rms.toFixed(3))
 }
 
-async function fetchJsonTimeout<T>(url: string, timeoutMs = 3500): Promise<T | null> {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: { 'User-Agent': 'SkySieve-AI/0.3-Backtest' },
-    })
-    if (!res.ok) return null
-    return (await res.json()) as T
-  } catch {
-    return null
-  } finally {
-    clearTimeout(timer)
+async function fetchJsonTimeout<T>(url: string, timeoutMs = 6500, retries = 1): Promise<T | null> {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'SkySieve-AI/0.3-Backtest' },
+      })
+      if (res.ok) return (await res.json()) as T
+    } catch {
+      // Retry once if timeout/transient
+    } finally {
+      clearTimeout(timer)
+    }
   }
+  return null
 }
 
 async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
@@ -131,7 +133,7 @@ export default async function handler(req: any, res: any) {
   try {
     const cohortLists = await Promise.all(
       ARCHIVAL_COHORTS.map(async (c) => {
-        const json = await fetchJsonTimeout<{ items?: ALeRCEObjectRow[] }>(c.url, 3500)
+        const json = await fetchJsonTimeout<{ items?: ALeRCEObjectRow[] }>(c.url, 6500, 1)
         const items = Array.isArray(json?.items)
           ? json.items.filter((i) => i?.oid && typeof i.meanra === 'number' && typeof i.meandec === 'number')
           : []
@@ -168,7 +170,7 @@ export default async function handler(req: any, res: any) {
       const isoDate = epochIso.replace('T', ' ').slice(0, 16) + ' UTC'
 
       const detUrl = `https://api.alerce.online/ztf/v1/objects/${encodeURIComponent(oid)}/detections`
-      const detJson = await fetchJsonTimeout<unknown>(detUrl, 2800)
+      const detJson = await fetchJsonTimeout<unknown>(detUrl, 3500, 0)
       const detRows = Array.isArray(detJson) ? (detJson as ALeRCEDetectionRow[]) : null
       const detectionsFetched = detRows !== null
       const sortedDet = (detRows ?? [])
@@ -255,7 +257,7 @@ export default async function handler(req: any, res: any) {
 
     const crossMatchMap = await runBatchCrossMatch(
       enriched.map((e) => ({ id: e.base.id, ra: e.base.ra, dec: e.base.dec, epochIso: e.epochIso })),
-      { maxBudgetMs: 16500, concurrency: 4, spacingMs: 40 },
+      { maxBudgetMs: 16500, concurrency: 2, spacingMs: 100 },
     )
 
     const items: BacktestItem[] = enriched.map((e) => {
