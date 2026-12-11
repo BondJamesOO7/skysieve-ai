@@ -114,7 +114,7 @@ async function fetchTextTimeout(url: string, timeoutMs = 4500): Promise<string |
   }
 }
 
-async function fetchJsonTimeout<T>(url: string, timeoutMs = 4000): Promise<T | null> {
+async function fetchJsonTimeout<T>(url: string, timeoutMs = 3500): Promise<T | null> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
@@ -356,7 +356,7 @@ export default async function handler(req: any, res: any) {
     const detPayloads = await Promise.all(
       slice.map(async (seed) => {
         const detUrl = `https://api.alerce.online/ztf/v1/objects/${encodeURIComponent(seed.oid)}/detections`
-        const raw = await fetchJsonTimeout<unknown>(detUrl, 4000)
+        const raw = await fetchJsonTimeout<unknown>(detUrl, 3500)
         const sorted = Array.isArray(raw)
           ? (raw as ALeRCEDetectionRow[])
               .filter((d) => typeof d.mjd === 'number' && typeof d.magpsf === 'number' && typeof d.ra === 'number' && typeof d.dec === 'number')
@@ -379,7 +379,7 @@ export default async function handler(req: any, res: any) {
     const valid = detPayloads.filter((x): x is NonNullable<typeof x> => x !== null)
     const crossMatchMap = await runBatchCrossMatch(
       valid.map((v) => ({ id: v.seed.oid, ra: v.firstRa, dec: v.firstDec, epochIso: v.firstEpochIso })),
-      { maxBudgetMs: 3800, concurrency: 2, spacingMs: 40, timeoutMs: 3200 },
+      { maxBudgetMs: 4800, concurrency: 2, spacingMs: 40, timeoutMs: 4500 },
     )
 
     const evaluated: BacktestEvaluatedObject[] = valid.map((v) => {
