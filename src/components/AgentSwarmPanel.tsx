@@ -19,7 +19,7 @@ import {
   Sun,
 } from 'lucide-react'
 import { evaluateSkepticRules } from '../../api/_lib/skeptic'
-import type { ExplainResponse, SimbadMatch, SkyCandidate } from '../../api/_lib/types'
+import type { CatalogQueryResult, ExplainResponse, SimbadMatch, SkyCandidate } from '../../api/_lib/types'
 import {
   computeVisibilityReport,
   type ObserverLocation,
@@ -78,6 +78,7 @@ function haversineArcsec(ra1Deg: number, dec1Deg: number, ra2Deg: number, dec2De
 }
 
 async function tryBrowserSimbadTap(c: SkyCandidate): Promise<SkyCandidate['crossMatch']['simbad'] | null> {
+  if (c.crossMatch.simbad.status !== 'not_run') return null
   try {
     const controller = new AbortController()
     const timer = window.setTimeout(() => controller.abort(), 5500)
@@ -119,10 +120,21 @@ async function tryBrowserSimbadTap(c: SkyCandidate): Promise<SkyCandidate['cross
         matches.length > 0
           ? matches.map((m) => `${m.mainId} [${m.otype}] (${m.sepArcsec}")`).join('; ')
           : '0 rows within 3.0" (IDIA TAP via browser)',
+      attempts: [
+        ...c.crossMatch.simbad.attempts,
+        { url: c.crossMatch.simbad.queryUrl, httpStatus: res.status, detail: `Browser CORS 200 OK (${matches.length} rows)` },
+      ],
     }
   } catch {
     return null
   }
+}
+
+function renderCatalogStatusBadge(status: CatalogQueryResult<unknown>['status'], count: number) {
+  if (status === 'not_applicable') return { text: 'N/A (FAST MOVER)', color: '#94a3b8' }
+  if (status === 'not_run') return { text: 'NOT RUN', color: '#fbbf24' }
+  if (status === 'match') return { text: `MATCH (${count})`, color: '#fda4af' }
+  return { text: 'NO MATCH (0)', color: '#6ee7b7' }
 }
 
 const OBSERVATORY_PRESETS: Array<{ label: string; lat: number; lon: number; elev: number }> = [
@@ -150,6 +162,7 @@ export function AgentSwarmPanel({
   onExportJson: (c: SkyCandidate, vis: VisibilityReport, explain: ExplainResponse | null) => void
 }) {
   const [showCalcDetails, setShowCalcDetails] = useState(false)
+  const [showAttemptLogs, setShowAttemptLogs] = useState(false)
   const [showManualLoc, setShowManualLoc] = useState(false)
   const [manualLat, setManualLat] = useState(String(observer.latitude))
   const [manualLon, setManualLon] = useState(String(observer.longitude))
@@ -179,6 +192,8 @@ export function AgentSwarmPanel({
         id: candidate.id,
         archive: candidate.archive,
         detections: candidate.detections,
+        apparentMagnitude: candidate.apparentMagnitude,
+        apparentMagnitudeBand: candidate.apparentMagnitudeBand,
         scoutMetrics: candidate.scoutMetrics,
         ztfMetrics: candidate.ztfMetrics,
         crossMatch: nextCrossMatch,
@@ -237,7 +252,7 @@ export function AgentSwarmPanel({
     setExplainData(null)
     void runExplain(candidate, visibility)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [candidate.id, candidate.crossMatch.simbad.queriedAtUtc, candidate.crossMatch.gaia.queriedAtUtc])
+  }, [candidate.id, candidate.crossMatch.simbad.queriedAtUtc, candidate.crossMatch.gaia.queriedAtUtc, candidate.crossMatch.skybot.queriedAtUtc])
 
   const handleRunCrossMatchNow = async () => {
     setRunningCrossMatch(true)
@@ -264,6 +279,8 @@ export function AgentSwarmPanel({
           id: candidate.id,
           archive: candidate.archive,
           detections: candidate.detections,
+          apparentMagnitude: candidate.apparentMagnitude,
+          apparentMagnitudeBand: candidate.apparentMagnitudeBand,
           scoutMetrics: candidate.scoutMetrics,
           ztfMetrics: candidate.ztfMetrics,
           crossMatch: nextCrossMatch,
@@ -307,8 +324,37 @@ export function AgentSwarmPanel({
     URL.revokeObjectURL(url)
   }
 
-  const { simbad, gaia } = candidate.crossMatch
-  const anyCrossMatchNotRun = simbad.status === 'not_run' || gaia.status === 'not_run'
+  const { simbad, gaia, skybot } = candidate.crossMatch
+  const catalogs = [simbad, gaia, skybot]
+  const applicableCatalogs = catalogs.filter((q) => q.status !== 'not_applicable')
+  const succeededCount = applicableCatalogs.filter((q) => q.status === 'match' || q.status === 'no_match').length
+  const notRunCount = applicableCatalogs.filter((q) => q.status === 'not_run').length
+  const anyCrossMatchNotRun = notRunCount > 0
+  const allApplicableFailed = applicableCatalogs.length > 0 && succeededCount === 0
+
+  let bannerTitle = 'All deterministic/LLM stages executed with verifiable queries'
+  let bannerBg = 'rgba(16, 185, 129, 0.12)'
+  let bannerBorder = '1px solid rgba(16, 185, 129, 0.35)'
+  let bannerTextColor = '#6ee7b7'
+
+  if (applicableCatalogs.length === 0) {
+    bannerTitle = 'Stationary Cross-Match N/A (fast-moving NEOCP tracklet)'
+  } else if (allApplicableFailed) {
+    bannerTitle = 'Cross-Match unavailable (0 catalog queries succeeded)'
+    bannerBg = 'rgba(244, 63, 94, 0.14)'
+    bannerBorder = '1px solid rgba(244, 63, 94, 0.45)'
+    bannerTextColor = '#fda4af'
+  } else if (anyCrossMatchNotRun) {
+    bannerTitle = `Partial Cross-Match (${succeededCount}/${applicableCatalogs.length} catalogs succeeded)`
+    bannerBg = 'rgba(245, 158, 11, 0.12)'
+    bannerBorder = '1px solid rgba(245, 158, 11, 0.4)'
+    bannerTextColor = '#fcd34d'
+  }
+
+  const simBadge = renderCatalogStatusBadge(simbad.status, simbad.matchCount)
+  const gaiaBadge = renderCatalogStatusBadge(gaia.status, gaia.matchCount)
+  const skybotBadge = renderCatalogStatusBadge(skybot.status, skybot.matchCount)
+  const allAttempts = [...simbad.attempts, ...gaia.attempts, ...skybot.attempts]
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -316,8 +362,8 @@ export function AgentSwarmPanel({
         style={{
           borderRadius: 10,
           padding: '8px 10px',
-          background: anyCrossMatchNotRun ? 'rgba(245, 158, 11, 0.12)' : 'rgba(16, 185, 129, 0.12)',
-          border: anyCrossMatchNotRun ? '1px solid rgba(245, 158, 11, 0.4)' : '1px solid rgba(16, 185, 129, 0.35)',
+          background: bannerBg,
+          border: bannerBorder,
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -328,14 +374,10 @@ export function AgentSwarmPanel({
           <div style={{ fontSize: 11, fontWeight: 800, color: '#fff', fontFamily: 'monospace' }}>
             {candidate.id} · Heuristic {candidate.skeptic.heuristicScore}/100 ({candidate.skeptic.priority})
           </div>
-          <div style={{ fontSize: 10, color: anyCrossMatchNotRun ? '#fcd34d' : '#6ee7b7' }}>
-            {anyCrossMatchNotRun
-              ? 'Pipeline complete with partial Cross-Match (see "not run" steps below)'
-              : 'All 5 deterministic/LLM stages executed with verifiable queries'}
-          </div>
+          <div style={{ fontSize: 10, color: bannerTextColor }}>{bannerTitle}</div>
         </div>
-        <span style={{ fontSize: 10, fontWeight: 800, fontFamily: 'monospace', color: '#cbd5e1' }}>
-          {candidate.skeptic.passedCount}P / {candidate.skeptic.flaggedCount}F / {candidate.skeptic.notRunCount}NR
+        <span style={{ fontSize: 10, fontWeight: 800, fontFamily: 'monospace', color: '#cbd5e1', whiteSpace: 'nowrap' }}>
+          {candidate.skeptic.passedCount}P / {candidate.skeptic.flaggedCount}F / {candidate.skeptic.notRunCount}NR / {candidate.skeptic.notApplicableCount}N/A
         </span>
       </div>
 
@@ -475,7 +517,7 @@ export function AgentSwarmPanel({
           </div>
           <div style={{ marginTop: 3, fontSize: 10, color: '#94a3b8' }}>
             {visibility.plus12h.available && visibility.plus12h.nextRaDeg !== null
-              ? `+12h: RA ${visibility.plus12h.nextRaDeg.toFixed(3)}°, Dec ${visibility.plus12h.nextDecDeg!.toFixed(3)}° (Alt ${visibility.targetAlt12hDeg}°)`
+              ? `+12h (${visibility.plus12h.methodLabel}): RA ${visibility.plus12h.nextRaDeg.toFixed(3)}°, Dec ${visibility.plus12h.nextDecDeg!.toFixed(3)}° (Alt ${visibility.targetAlt12hDeg}°)`
               : '+12h position: unavailable (no directional rate)'}
           </div>
         </div>
@@ -503,7 +545,7 @@ export function AgentSwarmPanel({
           </span>
           <span>
             {explainData?.llmStatus === 'completed'
-              ? `${explainData.usage.totalTokens} TOKENS ($${explainData.usage.measuredCostUsd.toFixed(5)})`
+              ? `${explainData.model}: ${explainData.usage.totalTokens} TOKENS ($${explainData.usage.measuredCostUsd.toFixed(5)})`
               : '0 LLM TOKENS USED'}
           </span>
         </div>
@@ -517,7 +559,7 @@ export function AgentSwarmPanel({
             {candidate.archive === 'NASA JPL Scout' ? (
               <>
                 Ingested Scout NEOCP tracklet · <strong>H = {candidate.absoluteMagnitudeH ?? 'n/a'}</strong> (abs) ·{' '}
-                <strong>V = {candidate.apparentMagnitude ?? 'n/a'}</strong> (apparent) · {candidate.detections} obs · arc{' '}
+                <strong>Vmag = {candidate.apparentMagnitude ?? 'n/a'}</strong> (Scout predicted apparent) · {candidate.detections} obs · arc{' '}
                 {candidate.scoutMetrics?.arcHours ?? 'n/a'}h · unc {candidate.scoutMetrics?.uncArcmin ?? 'n/a'}′
               </>
             ) : (
@@ -526,11 +568,10 @@ export function AgentSwarmPanel({
                 <strong>
                   {candidate.apparentMagnitudeBand ?? 'mag'} = {candidate.apparentMagnitude ?? 'n/a'}
                 </strong>{' '}
-                (latest PSF) · {candidate.detections} dets · RF {candidate.ztfMetrics?.rfClass ?? 'n/a'} (
-                {candidate.ztfMetrics?.rfProb !== null && candidate.ztfMetrics?.rfProb !== undefined
-                  ? `${Math.round(candidate.ztfMetrics.rfProb * 100)}%`
-                  : 'n/a'}
-                )
+                (latest PSF) · {candidate.detections} dets · RF {candidate.ztfMetrics?.rfClass ?? 'n/a'} ·{' '}
+                {candidate.ztfMetrics?.ssDistArcsec !== null && candidate.ztfMetrics?.ssDistArcsec !== undefined
+                  ? `MPC ssdistnr=${candidate.ztfMetrics.ssDistArcsec}" (${candidate.ztfMetrics.ssName ?? 'SSO'})`
+                  : 'MPC ssdistnr=none'}
               </>
             )}
           </div>
@@ -558,7 +599,7 @@ export function AgentSwarmPanel({
 
         <div style={{ borderLeft: '2px solid #34d399', paddingLeft: 8, fontSize: 11, lineHeight: 1.45 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-            <span style={{ fontWeight: 800, color: '#34d399', fontFamily: 'monospace' }}>[2. Cross-Match · TAP 3″]</span>
+            <span style={{ fontWeight: 800, color: '#34d399', fontFamily: 'monospace' }}>[2. Cross-Match · Stars 3″ &amp; SkyBoT 30″]</span>
             {anyCrossMatchNotRun ? (
               <button
                 type="button"
@@ -584,43 +625,74 @@ export function AgentSwarmPanel({
               <span style={{ fontSize: 9, fontFamily: 'monospace', padding: '1px 5px', borderRadius: 4, background: '#0f172a', color: '#6ee7b7' }}>NO LLM</span>
             )}
           </div>
+
           <div style={{ color: '#cbd5e1', marginTop: 3 }}>
             <div>
-              <strong>SIMBAD:</strong>{' '}
-              <span style={{ color: simbad.status === 'not_run' ? '#fbbf24' : simbad.status === 'match' ? '#fda4af' : '#6ee7b7', fontFamily: 'monospace' }}>
-                {simbad.status === 'not_run' ? 'NOT RUN' : simbad.status === 'match' ? `MATCH (${simbad.matchCount})` : 'NO MATCH (0)'}
-              </span>{' '}
-              — {simbad.rawSummary}
+              <strong>SIMBAD (3″):</strong>{' '}
+              <span style={{ color: simBadge.color, fontFamily: 'monospace' }}>{simBadge.text}</span> — {simbad.rawSummary}
             </div>
             <div>
-              <strong>Gaia DR3:</strong>{' '}
-              <span style={{ color: gaia.status === 'not_run' ? '#fbbf24' : gaia.status === 'match' ? '#fda4af' : '#6ee7b7', fontFamily: 'monospace' }}>
-                {gaia.status === 'not_run' ? 'NOT RUN' : gaia.status === 'match' ? `MATCH (${gaia.matchCount})` : 'NO MATCH (0)'}
-              </span>{' '}
-              — {gaia.rawSummary}
+              <strong>Gaia DR3 (3″):</strong>{' '}
+              <span style={{ color: gaiaBadge.color, fontFamily: 'monospace' }}>{gaiaBadge.text}</span> — {gaia.rawSummary}
+            </div>
+            <div>
+              <strong>SkyBoT SSO (30″):</strong>{' '}
+              <span style={{ color: skybotBadge.color, fontFamily: 'monospace' }}>{skybotBadge.text}</span> — {skybot.rawSummary}
             </div>
           </div>
+
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginTop: 4, fontSize: 10 }}>
             <a href={simbad.browserUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#34d399', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
               <span>Open SIMBAD Cone Search</span> <ExternalLink size={10} />
             </a>
-            <a href={simbad.queryUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#34d399', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-              <span>SIMBAD TAP JSON</span> <ExternalLink size={10} />
-            </a>
             <a href={gaia.queryUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#34d399', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-              <span>Open Gaia DR3 TAP Query</span> <ExternalLink size={10} />
+              <span>Gaia DR3 TAP Query</span> <ExternalLink size={10} />
+            </a>
+            <a href={skybot.queryUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#34d399', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+              <span>SkyBoT Query</span> <ExternalLink size={10} />
             </a>
           </div>
+
+          {allAttempts.length > 0 && (
+            <div style={{ marginTop: 4 }}>
+              <button
+                type="button"
+                onClick={() => setShowAttemptLogs((v) => !v)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  background: 'transparent',
+                  color: '#94a3b8',
+                  fontSize: 10,
+                  padding: 0,
+                  fontWeight: 700,
+                }}
+              >
+                {showAttemptLogs ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                <span>{showAttemptLogs ? 'Hide server query attempt logs' : `Show query attempt logs (${allAttempts.length})`}</span>
+              </button>
+              {showAttemptLogs && (
+                <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', gap: 3, fontSize: 9, fontFamily: 'monospace', color: '#94a3b8', background: '#020617', padding: 6, borderRadius: 6 }}>
+                  {allAttempts.map((a, idx) => (
+                    <div key={idx} style={{ wordBreak: 'break-all' }}>
+                      [{a.httpStatus ?? 'ERR'}] {a.detail} — {a.url}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div style={{ borderLeft: '2px solid #fbbf24', paddingLeft: 8, fontSize: 11, lineHeight: 1.45 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
-            <span style={{ fontWeight: 800, color: '#fbbf24', fontFamily: 'monospace' }}>[3. Orbit Linker · astronomy-engine]</span>
+            <span style={{ fontWeight: 800, color: '#fbbf24', fontFamily: 'monospace' }}>
+              [3. Orbit Linker · {visibility.plus12h.methodLabel}]
+            </span>
             <span style={{ fontSize: 9, fontFamily: 'monospace', padding: '1px 5px', borderRadius: 4, background: '#0f172a', color: '#fde68a' }}>NO LLM</span>
           </div>
-          <div style={{ color: '#cbd5e1', marginTop: 2 }}>
-            {visibility.plus12h.formulaExplanation}
-          </div>
+          <div style={{ color: '#cbd5e1', marginTop: 2 }}>{visibility.plus12h.formulaExplanation}</div>
           <button
             type="button"
             onClick={() => setShowCalcDetails((v) => !v)}
