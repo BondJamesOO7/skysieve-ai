@@ -98,12 +98,15 @@ export function ArchivalBacktestPanel({
   const [seeding, setSeeding] = useState(false)
   const [running, setRunning] = useState(false)
   const [abortFlag, setAbortFlag] = useState(false)
-  const [progress, setProgress] = useState<{ done: number; total: number }>({ done: 0, total: 0 })
+  const [progress, setProgress] = useState<{ done: number; total: number; failed: number }>({
+    done: 0,
+    total: 0,
+    failed: 0,
+  })
   const [evaluated, setEvaluated] = useState<BacktestEvaluatedObject[]>([])
   const [error, setError] = useState<string | null>(null)
   const [variantTab, setVariantTab] = useState<'first_alert' | 'first_3_days'>('first_alert')
 
-  // Optional Multimodal Vision Experiment
   const [visionRunning, setVisionRunning] = useState(false)
   const [visionResults, setVisionResults] = useState<Record<string, VisionTriageResponse>>({})
   const [visionNotice, setVisionNotice] = useState<string | null>(null)
@@ -136,17 +139,14 @@ export function ArchivalBacktestPanel({
     setError(null)
     setEvaluated([])
     setVisionResults({})
-    setProgress({ done: 0, total: dataset.length })
+    setProgress({ done: 0, total: dataset.length, failed: 0 })
 
-    const batchSize = 2 // 2 objects per Vercel call keeps every invocation well under 10s
-    let stopped = false
-
-    for (let i = 0; i < dataset.length && !stopped; i += batchSize) {
-      if (abortFlag) {
-        stopped = true
-        break
-      }
-      const slice = dataset.slice(i, i + batchSize)
+    let doneCount = 0
+    let failedCount = 0
+    // 1 object per Vercel invocation (< 8.5s guaranteed under Hobby 10s limit)
+    for (let i = 0; i < dataset.length; i += 1) {
+      if (abortFlag) break
+      const slice = [dataset[i]]
       try {
         const res = await fetch('/api/backtest', {
           method: 'POST',
@@ -155,14 +155,19 @@ export function ArchivalBacktestPanel({
         })
         if (res.ok) {
           const json = (await res.json()) as { ok: boolean; evaluated?: BacktestEvaluatedObject[] }
-          if (json.ok && Array.isArray(json.evaluated)) {
+          if (json.ok && Array.isArray(json.evaluated) && json.evaluated.length > 0) {
             setEvaluated((prev) => [...prev, ...json.evaluated!])
+          } else {
+            failedCount += 1
           }
+        } else {
+          failedCount += 1
         }
       } catch {
-        // Continue remaining batches
+        failedCount += 1
       }
-      setProgress({ done: Math.min(dataset.length, i + slice.length), total: dataset.length })
+      doneCount += 1
+      setProgress({ done: doneCount, total: dataset.length, failed: failedCount })
     }
     setRunning(false)
   }
@@ -172,7 +177,6 @@ export function ArchivalBacktestPanel({
     setVisionRunning(true)
     setVisionNotice(null)
 
-    // Pick balanced sample: up to 5 real astrophysical (SN/AGN/CV) + up to 5 bogus negatives with candid
     const realPool = evaluated
       .filter((e) => e.firstAlertCandid && (e.seed.expectedClass === 'SN' || e.seed.expectedClass === 'AGN' || e.seed.expectedClass === 'CV_STAR'))
       .slice(0, 5)
@@ -378,9 +382,12 @@ export function ArchivalBacktestPanel({
         </div>
       </div>
 
-      {running && (
-        <div style={{ fontSize: 11, fontFamily: 'monospace', color: '#7dd3fc' }}>
-          Evaluating truncated t0 &amp; t0+72h cohorts in 2-object batches: {progress.done} / {progress.total}
+      {(running || progress.failed > 0) && (
+        <div style={{ fontSize: 11, fontFamily: 'monospace', color: progress.failed > 0 ? '#fbbf24' : '#7dd3fc' }}>
+          {running
+            ? `Evaluating truncated t0 & t0+72h (1 object/call): ${progress.done} / ${progress.total}`
+            : `Completed ${evaluated.length}/${progress.total}`}
+          {progress.failed > 0 ? ` · ${progress.failed} request(s) failed/timed out` : ''}
         </div>
       )}
 
@@ -392,7 +399,6 @@ export function ArchivalBacktestPanel({
 
       {evaluated.length > 0 && (
         <>
-          {/* Variant Switcher + Overall Precision/Recall */}
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
             <div style={{ display: 'flex', gap: 6 }}>
               <button
@@ -432,7 +438,6 @@ export function ArchivalBacktestPanel({
             </div>
           </div>
 
-          {/* Per-Class Breakdown */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 }}>
             {(['SN', 'AGN', 'CV_STAR', 'BOGUS_ARTIFACT', 'ASTEROID'] as const).map((cls) => {
               const b = activeMetrics.byClass[cls]
@@ -452,7 +457,6 @@ export function ArchivalBacktestPanel({
             })}
           </div>
 
-          {/* Vision Experiment Summary */}
           {(visionEntries.length > 0 || visionNotice) && (
             <div style={{ borderRadius: 12, background: '#040814', border: '1px solid rgba(52, 211, 153, 0.35)', padding: 12, fontSize: 11 }}>
               <div style={{ fontWeight: 800, color: '#6ee7b7', marginBottom: 4 }}>
@@ -470,14 +474,13 @@ export function ArchivalBacktestPanel({
             </div>
           )}
 
-          {/* Per-Object Table */}
           <div style={{ overflowX: 'auto', maxHeight: 420 }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11, textAlign: 'left' }}>
               <thead>
                 <tr style={{ borderBottom: '1px solid #1e293b', color: '#94a3b8', fontFamily: 'monospace', fontSize: 10 }}>
                   <th style={{ padding: '6px 8px' }}>Object</th>
                   <th style={{ padding: '6px 8px' }}>Label &amp; Source</th>
-                  <th style={{ padding: '6px 8px' }}>Window Dets / DRB</th>
+                  <th style={{ padding: '6px 8px' }}>Window Dets / RB</th>
                   <th style={{ padding: '6px 8px' }}>SIMBAD (3″ &amp; otype)</th>
                   <th style={{ padding: '6px 8px' }}>Gaia DR3 (3″)</th>
                   <th style={{ padding: '6px 8px' }}>SkyBoT / MPC</th>
@@ -496,6 +499,12 @@ export function ArchivalBacktestPanel({
                   const simError = sim.status === 'not_run' ? sim.rawSummary : null
                   const gaiaError = gaia.status === 'not_run' ? gaia.rawSummary : null
                   const skyError = sky.status === 'not_run' ? sky.rawSummary : null
+                  const drbVal = v.candidate.ztfMetrics?.medianDrb
+                  const rbVal = v.candidate.ztfMetrics?.medianRb
+                  const shownRb =
+                    drbVal !== null && drbVal !== undefined && drbVal > 0
+                      ? `DRB ${drbVal.toFixed(2)}`
+                      : `RB ${rbVal?.toFixed(2) ?? 'n/a'}`
 
                   return (
                     <tr key={row.seed.oid} style={{ borderBottom: '1px solid rgba(30,41,59,0.65)', color: '#e2e8f0' }}>
@@ -511,7 +520,7 @@ export function ArchivalBacktestPanel({
                         </div>
                       </td>
                       <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>
-                        {v.truncatedDetections}/{v.totalDetectionsAvailable} · DRB {v.candidate.ztfMetrics?.medianDrb?.toFixed(2) ?? 'n/a'}
+                        {v.truncatedDetections}/{v.totalDetectionsAvailable} · {shownRb}
                       </td>
                       <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>
                         <span style={{ color: v.simbadTypeMatch === 'type_match' ? '#34d399' : v.simbadTypeMatch === 'other_match' ? '#38bdf8' : sim.status === 'not_run' ? '#fbbf24' : '#94a3b8' }}>
