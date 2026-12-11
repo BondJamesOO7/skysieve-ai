@@ -21,6 +21,7 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import type { ExplainResponse, MeasuredTokenStats, ScanResponse, SkyCandidate } from '../api/_lib/types'
+import { ArchivalBacktestPanel } from './components/ArchivalBacktestPanel'
 import { CandidateEvidenceAside } from './components/CandidateEvidenceAside'
 import {
   computePlus12hPosition,
@@ -1217,6 +1218,8 @@ export default function App() {
             />
           </aside>
         </section>
+
+        <ArchivalBacktestPanel observer={observer} onUsageLogged={handleUsageLogged} />
 
         <section
           style={{
