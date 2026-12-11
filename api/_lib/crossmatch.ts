@@ -11,8 +11,8 @@ const STAR_RADIUS_ARCSEC = 3
 const STAR_RADIUS_DEG = STAR_RADIUS_ARCSEC / 3600
 const SKYBOT_RADIUS_ARCSEC = 30
 const CACHE_TTL_MS = 30 * 60 * 1000
-const DEFAULT_BATCH_TIMEOUT_MS = 4500
-const SINGLE_TIMEOUT_MS = 11000
+const DEFAULT_BATCH_TIMEOUT_MS = 3800
+const SINGLE_TIMEOUT_MS = 10000
 
 const STANDARD_HEADERS = {
   'User-Agent': 'Mozilla/5.0 (compatible; SkySieveAI/0.4; +https://skysieve-ai-five.vercel.app)',
@@ -27,8 +27,24 @@ interface CacheEntry {
 const crossMatchCache = new Map<string, CacheEntry>()
 
 const GAIA_MIRRORS = [
-  'https://gaia.ari.uni-heidelberg.de/tap/sync',
-  'https://gea.esac.esa.int/tap-server/tap/sync',
+  {
+    name: 'NOIRLab Data Lab',
+    endpoint: 'https://datalab.noirlab.edu/tap/sync',
+    table: 'gaia_dr3.gaia_source',
+    useIcrs: true,
+  },
+  {
+    name: 'ARI Heidelberg',
+    endpoint: 'https://gaia.ari.uni-heidelberg.de/tap/sync',
+    table: 'gaiadr3.gaia_source',
+    useIcrs: false,
+  },
+  {
+    name: 'ESA Gaia TAP',
+    endpoint: 'https://gea.esac.esa.int/tap-server/tap/sync',
+    table: 'gaiadr3.gaia_source',
+    useIcrs: false,
+  },
 ] as const
 
 function haversineArcsec(ra1Deg: number, dec1Deg: number, ra2Deg: number, dec2Deg: number): number {
@@ -63,12 +79,15 @@ export function buildSimbadUrls(ra: number, dec: number) {
 }
 
 export function buildGaiaUrls(ra: number, dec: number, mirrorIdx = 0) {
-  const endpoint = GAIA_MIRRORS[mirrorIdx] ?? GAIA_MIRRORS[0]
+  const mirror = GAIA_MIRRORS[mirrorIdx] ?? GAIA_MIRRORS[0]
   const raStr = ra.toFixed(6)
   const decStr = dec.toFixed(6)
   const radStr = STAR_RADIUS_DEG.toFixed(9)
-  const adql = `SELECT TOP 5 source_id, ra, dec, phot_g_mean_mag, parallax, pmra, pmdec FROM gaiadr3.gaia_source WHERE 1 = CONTAINS(POINT(ra, dec), CIRCLE(${raStr}, ${decStr}, ${radStr}))`
-  const queryUrl = `${endpoint}?REQUEST=doQuery&LANG=ADQL&FORMAT=json&QUERY=${encodeURIComponent(adql)}`
+  const geom = mirror.useIcrs
+    ? `CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', ${raStr}, ${decStr}, ${radStr}))`
+    : `CONTAINS(POINT(ra, dec), CIRCLE(${raStr}, ${decStr}, ${radStr}))`
+  const adql = `SELECT TOP 5 source_id, ra, dec, phot_g_mean_mag, parallax, pmra, pmdec FROM ${mirror.table} WHERE 1 = ${geom}`
+  const queryUrl = `${mirror.endpoint}?REQUEST=doQuery&LANG=ADQL&FORMAT=json&QUERY=${encodeURIComponent(adql)}`
   return { queryUrl, browserUrl: queryUrl }
 }
 
@@ -258,6 +277,7 @@ async function queryGaia(ra: number, dec: number, timeoutMs: number): Promise<Ca
   let lastUrls = buildGaiaUrls(ra, dec, 0)
 
   for (let i = 0; i < GAIA_MIRRORS.length; i++) {
+    const mirror = GAIA_MIRRORS[i]
     const { queryUrl, browserUrl } = buildGaiaUrls(ra, dec, i)
     lastUrls = { queryUrl, browserUrl }
     try {
@@ -266,7 +286,7 @@ async function queryGaia(ra: number, dec: number, timeoutMs: number): Promise<Ca
         const body = await res.text().catch(() => '')
         const snip = cleanSnippet(body)
         lastReason = res.status === 429 || res.status === 503 ? `rate_limited_http_${res.status}` : `http_${res.status}`
-        attempts.push({ url: queryUrl, httpStatus: res.status, detail: `HTTP ${res.status}${snip ? `: ${snip}` : ''}` })
+        attempts.push({ url: queryUrl, httpStatus: res.status, detail: `${mirror.name} HTTP ${res.status}${snip ? `: ${snip}` : ''}` })
         continue
       }
 
@@ -293,7 +313,7 @@ async function queryGaia(ra: number, dec: number, timeoutMs: number): Promise<Ca
         })
         .sort((a, b) => a.sepArcsec - b.sepArcsec)
 
-      attempts.push({ url: queryUrl, httpStatus: res.status, detail: `200 OK (${matches.length} rows)` })
+      attempts.push({ url: queryUrl, httpStatus: res.status, detail: `${mirror.name} 200 OK (${matches.length} rows)` })
       return {
         catalog: 'Gaia DR3',
         status: matches.length > 0 ? 'match' : 'no_match',
@@ -308,13 +328,13 @@ async function queryGaia(ra: number, dec: number, timeoutMs: number): Promise<Ca
             ? matches
                 .map((m) => `Gaia DR3 ${m.sourceId}${m.photGMeanMag !== null ? ` (G=${m.photGMeanMag.toFixed(2)})` : ''} (${m.sepArcsec}")`)
                 .join('; ')
-            : '0 rows returned within 3.0"',
+            : `0 rows within 3.0" (${mirror.name})`,
         attempts,
       }
     } catch (err) {
       const isAbort = err instanceof Error && err.name === 'AbortError'
       lastReason = isAbort ? 'timeout' : 'network_error'
-      attempts.push({ url: queryUrl, httpStatus: null, detail: isAbort ? `Timeout (${timeoutMs}ms)` : 'Network error' })
+      attempts.push({ url: queryUrl, httpStatus: null, detail: `${mirror.name} ${isAbort ? `Timeout (${timeoutMs}ms)` : 'Network error'}` })
     }
   }
 
@@ -340,7 +360,6 @@ async function querySkybot(ra: number, dec: number, epochIso: string, timeoutMs:
 
   try {
     const res = await fetchWithTimeout(queryUrl, timeoutMs)
-    // IMCCE SkyBoT returns HTTP 204 No Content when 0 Solar System objects are in the cone
     if (res.status === 204) {
       attempts.push({ url: queryUrl, httpStatus: 204, detail: '204 No Content (0 SSO in cone)' })
       return {
