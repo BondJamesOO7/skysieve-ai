@@ -8,21 +8,60 @@ interface BacktestItem {
   candidate: SkyCandidate
 }
 
-interface BacktestResponse {
+interface CohortApiResponse {
   ok: boolean
   testedAtUtc: string
   cohortsQueried: Array<{ label: string; url: string }>
-  summary: {
-    totalObjects: number
-    snePassedRbAndDet: number
-    sneTotal: number
-    knownMatchedInSimbadOrGaia: number
-    knownStarOrAgnTotal: number
-    asteroidFlaggedOrSso: number
-    asteroidTotal: number
-  }
   items: BacktestItem[]
   error?: string
+}
+
+interface BacktestSummary {
+  totalObjects: number
+  snePassedRbAndDet: number
+  sneTotal: number
+  knownMatchedInSimbadOrGaia: number
+  knownStarOrAgnTotal: number
+  asteroidFlaggedOrSso: number
+  asteroidTotal: number
+}
+
+interface BacktestView {
+  testedAtUtc: string
+  cohortsQueried: Array<{ label: string; url: string }>
+  summary: BacktestSummary
+  items: BacktestItem[]
+}
+
+function buildSummary(items: BacktestItem[]): BacktestSummary {
+  const knownStarOrAgn = items.filter(
+    (i) => i.groundTruthGroup === 'AGN (Known Extragalactic)' || i.groundTruthGroup === 'CV/Nova (Known Star)',
+  )
+  const knownMatchedInSimbadOrGaia = knownStarOrAgn.filter(
+    (i) => i.candidate.crossMatch.simbad.status === 'match' || i.candidate.crossMatch.gaia.status === 'match',
+  ).length
+  const sneItems = items.filter((i) => i.groundTruthGroup === 'SNIa (Transient)')
+  const snePassedRbAndDet = sneItems.filter((i) => {
+    const detRule = i.candidate.skeptic.rules.find((r) => r.id === 'detection_count')
+    const rbRule = i.candidate.skeptic.rules.find((r) => r.id === 'real_bogus_score')
+    return detRule?.status === 'PASS' && rbRule?.status === 'PASS'
+  }).length
+  const asteroidItems = items.filter((i) => i.groundTruthGroup === 'Asteroid (Solar System)')
+  const asteroidFlaggedOrSso = asteroidItems.filter((i) => {
+    const ssoRule = i.candidate.skeptic.rules.find((r) => r.id === 'solar_system_match')
+    const detRule = i.candidate.skeptic.rules.find((r) => r.id === 'detection_count')
+    return ssoRule?.status === 'FLAG' || detRule?.status === 'FLAG'
+  }).length
+
+  return {
+    totalObjects: items.length,
+    snePassedRbAndDet,
+    sneTotal: sneItems.length,
+    knownMatchedInSimbadOrGaia,
+    knownStarOrAgnTotal: knownStarOrAgn.length,
+    asteroidFlaggedOrSso,
+    asteroidTotal: asteroidItems.length,
+  }
 }
 
 export function ArchivalBacktestPanel({
@@ -34,13 +73,9 @@ export function ArchivalBacktestPanel({
 }) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [result, setResult] = useState<BacktestResponse | null>(null)
+  const [result, setResult] = useState<BacktestView | null>(null)
   const [llmRunning, setLlmRunning] = useState(false)
-  const [llmProgress, setLlmProgress] = useState<{ done: number; total: number; quotaErrors: number }>({
-    done: 0,
-    total: 0,
-    quotaErrors: 0,
-  })
+  const [llmProgress, setLlmProgress] = useState<{ done: number; total: number }>({ done: 0, total: 0 })
   const [llmResults, setLlmResults] = useState<Record<string, ExplainResponse>>({})
 
   const runBacktest = async () => {
@@ -48,18 +83,42 @@ export function ArchivalBacktestPanel({
     setError(null)
     setLlmResults({})
     try {
-      const res = await fetch('/api/backtest')
-      if (!res.ok) {
-        const txt = await res.text()
-        setError(`HTTP ${res.status}: ${txt.slice(0, 160)}`)
+      const cohorts = ['snia', 'agn', 'cv', 'asteroid'] as const
+      const responses = await Promise.all(
+        cohorts.map(async (c) => {
+          const res = await fetch(`/api/backtest?cohort=${c}`)
+          if (!res.ok) {
+            const txt = await res.text()
+            throw new Error(`Cohort ${c} HTTP ${res.status}: ${txt.slice(0, 120)}`)
+          }
+          return (await res.json()) as CohortApiResponse
+        }),
+      )
+
+      const seen = new Set<string>()
+      const mergedItems: BacktestItem[] = []
+      const mergedCohorts: Array<{ label: string; url: string }> = []
+      for (const r of responses) {
+        if (!r.ok) continue
+        mergedCohorts.push(...(r.cohortsQueried ?? []))
+        for (const it of r.items ?? []) {
+          if (seen.has(it.candidate.id)) continue
+          seen.add(it.candidate.id)
+          mergedItems.push(it)
+        }
+      }
+
+      if (mergedItems.length === 0) {
+        setError('No archival objects returned from ALeRCE.')
         return
       }
-      const json = (await res.json()) as BacktestResponse
-      if (!json.ok) {
-        setError(json.error || 'Backtest returned ok=false')
-        return
-      }
-      setResult(json)
+
+      setResult({
+        testedAtUtc: new Date().toISOString(),
+        cohortsQueried: mergedCohorts,
+        summary: buildSummary(mergedItems),
+        items: mergedItems,
+      })
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Network error running backtest')
     } finally {
@@ -72,8 +131,7 @@ export function ArchivalBacktestPanel({
     setLlmRunning(true)
     const items = result.items
     let doneCount = 0
-    let quotaErrs = 0
-    setLlmProgress({ done: 0, total: items.length, quotaErrors: 0 })
+    setLlmProgress({ done: 0, total: items.length })
 
     for (const { candidate } of items) {
       const vis = computeVisibilityReport(candidate.ra, candidate.dec, candidate.motion, observer)
@@ -103,15 +161,13 @@ export function ArchivalBacktestPanel({
           setLlmResults((prev) => ({ ...prev, [candidate.id]: json }))
           if (json.llmStatus === 'completed') {
             onUsageLogged(json)
-          } else if (json.llmStatus === 'error') {
-            quotaErrs += 1
           }
         }
       } catch {
-        quotaErrs += 1
+        // Ignore single failure
       } finally {
         doneCount += 1
-        setLlmProgress({ done: doneCount, total: items.length, quotaErrors: quotaErrs })
+        setLlmProgress({ done: doneCount, total: items.length })
       }
       if (doneCount < items.length) {
         await new Promise((r) => window.setTimeout(r, 2000))
@@ -189,7 +245,7 @@ export function ArchivalBacktestPanel({
             }}
           >
             {loading ? <Loader2 size={13} /> : <Play size={13} />}
-            <span>{loading ? 'Running Historical Backtest...' : 'Run Archival Backtest (12 Objects)'}</span>
+            <span>{loading ? 'Running 4 Historical Cohorts...' : 'Run Archival Backtest (12 Objects)'}</span>
           </button>
 
           {result && (
