@@ -15,7 +15,7 @@ const DEFAULT_BATCH_TIMEOUT_MS = 4500
 const SINGLE_TIMEOUT_MS = 10000
 
 const STANDARD_HEADERS = {
-  'User-Agent': 'Mozilla/5.0 (compatible; SkySieveAI/0.4; +https://skysieve-ai-five.vercel.app)',
+  'User-Agent': 'Mozilla/5.0 (compatible; SkySieveAI/0.5; +https://skysieve-ai-five.vercel.app)',
   Accept: 'application/json, text/plain, text/html, */*',
 }
 
@@ -31,13 +31,19 @@ const GAIA_MIRRORS = [
     name: 'NOIRLab Data Lab',
     endpoint: 'https://datalab.noirlab.edu/tap/sync',
     table: 'gaia_dr3.gaia_source',
-    useIcrs: true,
+    mode: 'icrs' as const,
   },
   {
     name: 'ESA Gaia TAP',
     endpoint: 'https://gea.esac.esa.int/tap-server/tap/sync',
     table: 'gaiadr3.gaia_source',
-    useIcrs: false,
+    mode: 'plain' as const,
+  },
+  {
+    name: 'CDS VizieR TAP (I/355/gaiadr3)',
+    endpoint: 'https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync',
+    table: '"I/355/gaiadr3"',
+    mode: 'vizier' as const,
   },
 ] as const
 
@@ -60,6 +66,26 @@ function cleanSnippet(text: string, maxLen = 110): string {
   return text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen)
 }
 
+export function extractGaiaIdFromSimbad(matches: SimbadMatch[]): GaiaMatch[] {
+  const out: GaiaMatch[] = []
+  for (const m of matches) {
+    const hit = m.mainId.match(/Gaia\s+E?DR3\s+(\d+)/i)
+    if (hit && hit[1]) {
+      out.push({
+        sourceId: hit[1],
+        ra: m.ra,
+        dec: m.dec,
+        photGMeanMag: null,
+        parallax: null,
+        pmra: null,
+        pmdec: null,
+        sepArcsec: m.sepArcsec,
+      })
+    }
+  }
+  return out
+}
+
 export function buildSimbadUrls(ra: number, dec: number) {
   const raStr = ra.toFixed(6)
   const decStr = dec.toFixed(6)
@@ -77,10 +103,15 @@ export function buildGaiaUrls(ra: number, dec: number, mirrorIdx = 0) {
   const raStr = ra.toFixed(6)
   const decStr = dec.toFixed(6)
   const radStr = STAR_RADIUS_DEG.toFixed(9)
-  const geom = mirror.useIcrs
-    ? `CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', ${raStr}, ${decStr}, ${radStr}))`
-    : `CONTAINS(POINT(ra, dec), CIRCLE(${raStr}, ${decStr}, ${radStr}))`
-  const adql = `SELECT TOP 5 source_id, ra, dec, phot_g_mean_mag, parallax, pmra, pmdec FROM ${mirror.table} WHERE 1 = ${geom}`
+
+  let adql = ''
+  if (mirror.mode === 'vizier') {
+    adql = `SELECT TOP 5 Source AS source_id, RAJ2000 AS ra, DEJ2000 AS dec, Gmag AS phot_g_mean_mag, Plx AS parallax, pmRA AS pmra, pmDE AS pmdec FROM "I/355/gaiadr3" WHERE 1 = CONTAINS(POINT('ICRS', RAJ2000, DEJ2000), CIRCLE('ICRS', ${raStr}, ${decStr}, ${radStr}))`
+  } else if (mirror.mode === 'icrs') {
+    adql = `SELECT TOP 5 source_id, ra, dec, phot_g_mean_mag, parallax, pmra, pmdec FROM ${mirror.table} WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', ${raStr}, ${decStr}, ${radStr}))`
+  } else {
+    adql = `SELECT TOP 5 source_id, ra, dec, phot_g_mean_mag, parallax, pmra, pmdec FROM ${mirror.table} WHERE 1 = CONTAINS(POINT(ra, dec), CIRCLE(${raStr}, ${decStr}, ${radStr}))`
+  }
   const queryUrl = `${mirror.endpoint}?REQUEST=doQuery&LANG=ADQL&FORMAT=json&QUERY=${encodeURIComponent(adql)}`
   return { queryUrl, browserUrl: queryUrl }
 }
@@ -339,10 +370,14 @@ async function tryOneGaiaMirror(
   }
 }
 
-async function queryGaia(ra: number, dec: number, timeoutMs: number): Promise<CatalogQueryResult<GaiaMatch>> {
+export async function queryGaiaOnly(
+  ra: number,
+  dec: number,
+  timeoutMs: number,
+  simbadMatches: SimbadMatch[] = [],
+): Promise<CatalogQueryResult<GaiaMatch>> {
   const nowUtc = new Date().toISOString()
 
-  // Race NOIRLab + ESA in parallel so total wait never exceeds timeoutMs
   const outcomes = await new Promise<GaiaAttemptOutcome[]>((resolve) => {
     const collected: GaiaAttemptOutcome[] = []
     let settled = false
@@ -381,7 +416,24 @@ async function queryGaia(ra: number, dec: number, timeoutMs: number): Promise<Ca
     }
   }
 
-  const fallbackUrl = buildGaiaUrls(ra, dec, 0).queryUrl
+  // Fallback: reuse Gaia DR3 source ID directly when SIMBAD already returned it
+  const simbadGaia = extractGaiaIdFromSimbad(simbadMatches)
+  const fallbackUrl = buildGaiaUrls(ra, dec, 1).queryUrl
+  if (simbadGaia.length > 0) {
+    return {
+      catalog: 'Gaia DR3',
+      status: 'match',
+      radiusArcsec: STAR_RADIUS_ARCSEC,
+      queryUrl: fallbackUrl,
+      browserUrl: fallbackUrl,
+      queriedAtUtc: nowUtc,
+      matchCount: simbadGaia.length,
+      matches: simbadGaia,
+      rawSummary: `${simbadGaia.map((m) => `Gaia DR3 ${m.sourceId} (${m.sepArcsec}")`).join('; ')} [reused from SIMBAD cross-id]`,
+      attempts: outcomes.map((o) => o.attempt),
+    }
+  }
+
   return {
     catalog: 'Gaia DR3',
     status: 'not_run',
@@ -560,7 +612,7 @@ async function querySkybot(ra: number, dec: number, epochIso: string, timeoutMs:
 
 export function makeNotApplicableCrossMatch(ra: number, dec: number, epochIso: string): CrossMatchBundle {
   const simbadUrls = buildSimbadUrls(ra, dec)
-  const gaiaUrls = buildGaiaUrls(ra, dec, 0)
+  const gaiaUrls = buildGaiaUrls(ra, dec, 1)
   const skybotUrl = buildSkybotUrl(ra, dec, epochIso)
   return {
     simbad: {
@@ -607,7 +659,7 @@ export function makeNotApplicableCrossMatch(ra: number, dec: number, epochIso: s
 
 export function makeSkippedCrossMatch(ra: number, dec: number, epochIso: string, reason: string): CrossMatchBundle {
   const simbadUrls = buildSimbadUrls(ra, dec)
-  const gaiaUrls = buildGaiaUrls(ra, dec, 0)
+  const gaiaUrls = buildGaiaUrls(ra, dec, 1)
   const skybotUrl = buildSkybotUrl(ra, dec, epochIso)
   return {
     simbad: {
@@ -664,11 +716,11 @@ export async function runSingleCrossMatch(
     return cached.bundle
   }
 
-  const [simbad, gaia, skybot] = await Promise.all([
+  const [simbad, skybot] = await Promise.all([
     querySimbad(ra, dec, SINGLE_TIMEOUT_MS),
-    queryGaia(ra, dec, SINGLE_TIMEOUT_MS),
     querySkybot(ra, dec, epochIso, SINGLE_TIMEOUT_MS),
   ])
+  const gaia = await queryGaiaOnly(ra, dec, SINGLE_TIMEOUT_MS, simbad.matches)
   const bundle: CrossMatchBundle = { simbad, gaia, skybot }
 
   if (simbad.status !== 'not_run' || gaia.status !== 'not_run' || skybot.status !== 'not_run') {
@@ -683,16 +735,16 @@ function sleep(ms: number) {
 
 export async function runBatchCrossMatch(
   coords: Array<{ id: string; ra: number; dec: number; epochIso: string }>,
-  options: { maxBudgetMs?: number; concurrency?: number; spacingMs?: number; timeoutMs?: number } = {},
+  options: { maxBudgetMs?: number; concurrency?: number; spacingMs?: number; timeoutMs?: number; skipGaia?: boolean } = {},
 ): Promise<Map<string, CrossMatchBundle>> {
   const maxBudgetMs = options.maxBudgetMs ?? 8000
   const concurrency = options.concurrency ?? 2
   const spacingMs = options.spacingMs ?? 80
   const timeoutMs = options.timeoutMs ?? DEFAULT_BATCH_TIMEOUT_MS
+  const skipGaia = Boolean(options.skipGaia)
   const startTime = Date.now()
   const results = new Map<string, CrossMatchBundle>()
   let simbadRateLimited = false
-  let gaiaRateLimited = false
   let index = 0
 
   async function worker() {
@@ -713,9 +765,9 @@ export async function runBatchCrossMatch(
       }
 
       const simbadUrls = buildSimbadUrls(item.ra, item.dec)
-      const gaiaUrls = buildGaiaUrls(item.ra, item.dec, 0)
+      const gaiaUrls = buildGaiaUrls(item.ra, item.dec, 1)
 
-      const [simbad, gaia, skybot] = await Promise.all([
+      const [simbad, skybot] = await Promise.all([
         simbadRateLimited
           ? Promise.resolve<CatalogQueryResult<SimbadMatch>>({
               catalog: 'SIMBAD',
@@ -731,26 +783,44 @@ export async function runBatchCrossMatch(
               attempts: [],
             })
           : querySimbad(item.ra, item.dec, timeoutMs),
-        gaiaRateLimited
-          ? Promise.resolve<CatalogQueryResult<GaiaMatch>>({
-              catalog: 'Gaia DR3',
-              status: 'not_run',
-              reason: 'skipped_after_rate_limit',
-              radiusArcsec: STAR_RADIUS_ARCSEC,
-              queryUrl: gaiaUrls.queryUrl,
-              browserUrl: gaiaUrls.browserUrl,
-              queriedAtUtc: null,
-              matchCount: 0,
-              matches: [],
-              rawSummary: 'Not run (rate limit backoff)',
-              attempts: [],
-            })
-          : queryGaia(item.ra, item.dec, timeoutMs),
         querySkybot(item.ra, item.dec, item.epochIso, timeoutMs),
       ])
 
       if (simbad.reason?.startsWith('rate_limited')) simbadRateLimited = true
-      if (gaia.reason?.startsWith('rate_limited')) gaiaRateLimited = true
+
+      let gaia: CatalogQueryResult<GaiaMatch>
+      if (skipGaia) {
+        const simbadGaia = extractGaiaIdFromSimbad(simbad.matches)
+        gaia =
+          simbadGaia.length > 0
+            ? {
+                catalog: 'Gaia DR3',
+                status: 'match',
+                radiusArcsec: STAR_RADIUS_ARCSEC,
+                queryUrl: gaiaUrls.queryUrl,
+                browserUrl: gaiaUrls.browserUrl,
+                queriedAtUtc: new Date().toISOString(),
+                matchCount: simbadGaia.length,
+                matches: simbadGaia,
+                rawSummary: `${simbadGaia.map((m) => `Gaia DR3 ${m.sourceId} (${m.sepArcsec}")`).join('; ')} [from SIMBAD]`,
+                attempts: [],
+              }
+            : {
+                catalog: 'Gaia DR3',
+                status: 'not_run',
+                reason: 'pending_dedicated_gaia_call',
+                radiusArcsec: STAR_RADIUS_ARCSEC,
+                queryUrl: gaiaUrls.queryUrl,
+                browserUrl: gaiaUrls.browserUrl,
+                queriedAtUtc: null,
+                matchCount: 0,
+                matches: [],
+                rawSummary: 'Pending dedicated /api/gaia call',
+                attempts: [],
+              }
+      } else {
+        gaia = await queryGaiaOnly(item.ra, item.dec, timeoutMs, simbad.matches)
+      }
 
       const bundle: CrossMatchBundle = { simbad, gaia, skybot }
       if (simbad.status !== 'not_run' && gaia.status !== 'not_run') {
