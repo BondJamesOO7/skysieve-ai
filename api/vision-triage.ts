@@ -1,7 +1,7 @@
 import type { VisionTriageResponse } from './_lib/types.js'
 
 const VISION_WINDOW_MS = 10 * 60 * 1000
-const MAX_VISION_PER_IP = 10
+const MAX_VISION_PER_IP = 30
 const visionIpTimestamps = new Map<string, number[]>()
 const visionCache = new Map<string, { expiresAt: number; data: VisionTriageResponse }>()
 
@@ -23,22 +23,22 @@ function checkVisionRateLimit(ip: string): boolean {
   return true
 }
 
-async function fetchPngBase64(url: string): Promise<string | null> {
+async function fetchPngBase64(url: string): Promise<{ ok: boolean; status: number | null; b64: string | null }> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 4500)
   try {
     const res = await fetch(url, {
       signal: controller.signal,
-      headers: { 'User-Agent': 'SkySieve-AI/0.4' },
+      headers: { 'User-Agent': 'SkySieve-AI/0.5' },
     })
-    if (!res.ok) return null
+    if (!res.ok) return { ok: false, status: res.status, b64: null }
     const ct = res.headers.get('content-type') || ''
-    if (!ct.includes('image')) return null
+    if (!ct.includes('image')) return { ok: false, status: res.status, b64: null }
     const buf = await res.arrayBuffer()
-    if (buf.byteLength < 100) return null
-    return Buffer.from(buf).toString('base64')
+    if (buf.byteLength < 100) return { ok: false, status: res.status, b64: null }
+    return { ok: true, status: res.status, b64: Buffer.from(buf).toString('base64') }
   } catch {
-    return null
+    return { ok: false, status: null, b64: null }
   } finally {
     clearTimeout(timer)
   }
@@ -113,13 +113,13 @@ export default async function handler(req: any, res: any) {
     return res.status(200).json(out)
   }
 
-  const [sciB64, tplB64, diffB64] = await Promise.all([
+  const [sci, tpl, diff] = await Promise.all([
     fetchPngBase64(stampUrls.science),
     fetchPngBase64(stampUrls.template),
     fetchPngBase64(stampUrls.difference),
   ])
 
-  if (!sciB64 || !diffB64) {
+  if (!sci.b64 || !diff.b64) {
     const out: VisionTriageResponse = {
       ok: true,
       oid,
@@ -127,7 +127,7 @@ export default async function handler(req: any, res: any) {
       status: 'stamp_unavailable',
       prediction: null,
       confidence: null,
-      reason: 'ALeRCE cutout PNG stamps (science/difference) were unavailable or returned 404 for this candid.',
+      reason: `ALeRCE PNG stamps unavailable (sci=${sci.status ?? 'err'}, diff=${diff.status ?? 'err'}).`,
       model: null,
       stampUrls,
       usage: {
@@ -145,12 +145,12 @@ export default async function handler(req: any, res: any) {
     {
       text: 'You are an astronomical alert stamp inspector. Image 1 is SCIENCE, Image 2 (if present) is TEMPLATE, and the last image is DIFFERENCE. Classify whether the central source is a genuine astrophysical detection ("real", e.g. clean round PSF in difference image) or a detector/subtraction artifact ("artifact", e.g. dipole, streak, cosmic ray, bad pixel, saturation spike). Respond ONLY with JSON: {"prediction":"real"|"artifact","confidence":"high"|"medium"|"low","reason":"max 25 words"}.',
     },
-    { inlineData: { mimeType: 'image/png', data: sciB64 } },
+    { inlineData: { mimeType: 'image/png', data: sci.b64 } },
   ]
-  if (tplB64) parts.push({ inlineData: { mimeType: 'image/png', data: tplB64 } })
-  parts.push({ inlineData: { mimeType: 'image/png', data: diffB64 } })
+  if (tpl.b64) parts.push({ inlineData: { mimeType: 'image/png', data: tpl.b64 } })
+  parts.push({ inlineData: { mimeType: 'image/png', data: diff.b64 } })
 
-  const models = ['gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-flash-latest']
+  const models = ['gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-flash-latest']
   let lastErr = 'Vision call failed'
   for (const model of models) {
     try {
@@ -162,14 +162,14 @@ export default async function handler(req: any, res: any) {
           contents: [{ role: 'user', parts }],
           generationConfig: {
             temperature: 0.1,
-            maxOutputTokens: 512,
+            maxOutputTokens: 1024,
             responseMimeType: 'application/json',
           },
         }),
       })
       if (!r.ok) {
         const body = await r.text().catch(() => '')
-        lastErr = `HTTP ${r.status}: ${body.slice(0, 120)}`
+        lastErr = `${model} HTTP ${r.status}: ${body.slice(0, 120)}`
         if (r.status === 404 || r.status === 400 || r.status === 429) continue
         break
       }
@@ -177,10 +177,14 @@ export default async function handler(req: any, res: any) {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
         usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number }
       }
-      const raw = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}'
+      const raw = data.candidates?.[0]?.content?.parts?.[0]?.text || ''
       const s = raw.indexOf('{')
       const e = raw.lastIndexOf('}')
-      const parsed = JSON.parse(s !== -1 && e > s ? raw.slice(s, e + 1) : '{}') as {
+      if (s === -1 || e <= s) {
+        lastErr = `${model} non-JSON output`
+        continue
+      }
+      const parsed = JSON.parse(raw.slice(s, e + 1)) as {
         prediction?: 'real' | 'artifact'
         confidence?: 'high' | 'medium' | 'low'
         reason?: string
