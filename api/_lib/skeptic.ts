@@ -6,8 +6,6 @@ import type {
   SkepticRuleResult,
 } from './types.js'
 
-const DEFAULT_LIMITING_MAG = 20.5
-
 export interface SkepticInput {
   id: string
   archive: ArchiveSource
@@ -40,6 +38,7 @@ export interface SkepticInput {
 
 export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
   const rules: SkepticRuleResult[] = []
+  const limitingMag = input.archive === 'NASA JPL Scout' ? 20.5 : 21.0
 
   // Rule 1: Detection count
   const minDet = input.archive === 'NASA JPL Scout' ? 4 : 3
@@ -59,7 +58,7 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
         : input.evidence.detectionsApiUrl || input.evidence.explorerUrl,
   })
 
-  // Rule 2: ALeRCE Real/Bogus score (fall back to RB if DRB is null or pre-2019 sentinel 0.00)
+  // Rule 2: ALeRCE Real/Bogus score
   let effectiveRb: number | null = null
   if (input.archive === 'ZTF / ALeRCE') {
     const drbVal = input.ztfMetrics?.medianDrb
@@ -296,41 +295,41 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
   if (mag === null) {
     rules.push({
       id: 'magnitude_plausibility',
-      label: `Apparent Magnitude & Limit (${bandLabel} <= ${DEFAULT_LIMITING_MAG})`,
+      label: `Apparent Magnitude & Limit (${bandLabel} <= ${limitingMag})`,
       status: 'NOT_RUN',
       value: 'magnitude unavailable',
-      threshold: `<= ${DEFAULT_LIMITING_MAG} mag`,
+      threshold: `<= ${limitingMag} mag`,
       detail: 'No apparent magnitude returned by upstream feed.',
       evidenceUrl: input.evidence.apiSummaryUrl,
     })
   } else if (mag > 22 && input.detections >= 10) {
     rules.push({
       id: 'magnitude_plausibility',
-      label: `Apparent Magnitude & Limit (${bandLabel} <= ${DEFAULT_LIMITING_MAG})`,
+      label: `Apparent Magnitude & Limit (${bandLabel} <= ${limitingMag})`,
       status: 'FLAG',
       value: `${bandLabel}=${mag.toFixed(1)} with ${input.detections} obs`,
-      threshold: `<= ${DEFAULT_LIMITING_MAG} mag (implausible > 22 with >=10 obs)`,
+      threshold: `<= ${limitingMag} mag (implausible > 22 with >=10 obs)`,
       detail: `Predicted current V=${mag.toFixed(1)} is too faint for typical follow-up and implausible to sustain across ${input.detections} obs.`,
       evidenceUrl: input.evidence.apiEphemerisUrl || input.evidence.apiSummaryUrl,
     })
-  } else if (mag > DEFAULT_LIMITING_MAG) {
+  } else if (mag > limitingMag) {
     rules.push({
       id: 'magnitude_plausibility',
-      label: `Apparent Magnitude & Limit (${bandLabel} <= ${DEFAULT_LIMITING_MAG})`,
+      label: `Apparent Magnitude & Limit (${bandLabel} <= ${limitingMag})`,
       status: 'FLAG',
       value: `${bandLabel}=${mag.toFixed(2)} mag`,
-      threshold: `<= ${DEFAULT_LIMITING_MAG} mag`,
-      detail: `Fainter than ${DEFAULT_LIMITING_MAG} mag limiting threshold; requires larger aperture (>1m) telescope.`,
+      threshold: `<= ${limitingMag} mag`,
+      detail: `Fainter than ${limitingMag} mag limiting threshold; requires larger aperture telescope.`,
       evidenceUrl: input.evidence.apiSummaryUrl,
     })
   } else {
     rules.push({
       id: 'magnitude_plausibility',
-      label: `Apparent Magnitude & Limit (${bandLabel} <= ${DEFAULT_LIMITING_MAG})`,
+      label: `Apparent Magnitude & Limit (${bandLabel} <= ${limitingMag})`,
       status: 'PASS',
       value: `${bandLabel}=${mag.toFixed(2)} mag`,
-      threshold: `<= ${DEFAULT_LIMITING_MAG} mag`,
-      detail: `Within <= ${DEFAULT_LIMITING_MAG} mag observable range for small/amateur telescopes.`,
+      threshold: `<= ${limitingMag} mag`,
+      detail: `Within <= ${limitingMag} mag observable range.`,
       evidenceUrl: input.evidence.apiSummaryUrl,
     })
   }
@@ -340,7 +339,7 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
   const notRunCount = rules.filter((r) => r.status === 'NOT_RUN').length
   const notApplicableCount = rules.filter((r) => r.status === 'N/A').length
 
-  const magAdj = mag === null ? 0 : mag <= DEFAULT_LIMITING_MAG ? 8 : mag <= 22 ? 0 : -22
+  const magAdj = mag === null ? 0 : mag <= limitingMag ? 8 : mag <= 22 ? 0 : -22
 
   let heuristicScore = 40
   let heuristicFormula = ''
@@ -352,8 +351,8 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
     heuristicFormula = `clamp(0..100, round(0.65*neo(${neo}) + 0.20*pha(${pha}) + det(${detBonus}) + magAdj(${magAdj})))`
   } else {
     const rb = effectiveRb ?? 0.5
-    const rfProb = input.ztfMetrics?.rfProb ?? 0.5
-    const noveltyTerm = Math.round((1 - rfProb) * 30)
+    const rfProb = input.ztfMetrics?.rfProb
+    const noveltyTerm = rfProb !== null && rfProb !== undefined ? Math.round((1 - rfProb) * 30) : 22
     const rbTerm = Math.round(rb * 30)
     const detTerm = Math.min(15, input.detections * 2)
     const catMatchReject = (simbad.status === 'match' && !simbadOnlyPostDiscoverySn) || gaia.status === 'match' || skybot.status === 'match'
@@ -363,7 +362,7 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
         ? 10
         : 0
     heuristicScore = Math.max(0, Math.min(100, 10 + noveltyTerm + rbTerm + detTerm + catAdj + magAdj))
-    heuristicFormula = `clamp(0..100, 10 + (1-rf(${rfProb.toFixed(2)}))*30 + rb(${rb.toFixed(2)})*30 + min(15,ndet*2)(${detTerm}) + cat(${catAdj}) + magAdj(${magAdj}))`
+    heuristicFormula = `clamp(0..100, 10 + nov(${noveltyTerm}) + rb(${rb.toFixed(2)})*30 + min(15,ndet*2)(${detTerm}) + cat(${catAdj}) + magAdj(${magAdj}))`
   }
 
   const priority: 'HIGH' | 'MEDIUM' | 'LOW' =
