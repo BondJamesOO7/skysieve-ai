@@ -114,21 +114,23 @@ async function fetchTextTimeout(url: string, timeoutMs = 4500): Promise<string |
   }
 }
 
-async function fetchJsonTimeout<T>(url: string, timeoutMs = 4000): Promise<T | null> {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: { 'User-Agent': 'SkySieve-AI/0.4-Backtest' },
-    })
-    if (!res.ok) return null
-    return (await res.json()) as T
-  } catch {
-    return null
-  } finally {
-    clearTimeout(timer)
+async function fetchJsonTimeout<T>(url: string, timeoutMs = 5500, retries = 1): Promise<T | null> {
+  for (let i = 0; i <= retries; i++) {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'SkySieve-AI/0.4-Backtest' },
+      })
+      if (res.ok) return (await res.json()) as T
+    } catch {
+      // Retry once on timeout
+    } finally {
+      clearTimeout(timer)
+    }
   }
+  return null
 }
 
 async function buildSeedCohort(perClass: number): Promise<BenchmarkSeedItem[]> {
@@ -156,7 +158,6 @@ async function buildSeedCohort(perClass: number): Promise<BenchmarkSeedItem[]> {
   const out: BenchmarkSeedItem[] = []
   const seen = new Set<string>()
 
-  // 1. Spectroscopically confirmed SNe from Caltech ZTF BTS / TNS
   if (btsCsv) {
     const lines = btsCsv.split('\n')
     let snCount = 0
@@ -254,7 +255,7 @@ function buildVariantCandidate(
 
   const ztfMetrics: SkyCandidate['ztfMetrics'] = {
     rfClass: seed.labelText,
-    rfProb: null, // Do NOT leak downstream classifier probability into truncated t0/72h triage
+    rfProb: null,
     medianRb: median(rbValues) !== null ? Number(median(rbValues)!.toFixed(3)) : null,
     medianDrb: median(drbValues) !== null ? Number(median(drbValues)!.toFixed(3)) : null,
     positiveDiffFraction: posDiffFraction,
@@ -279,6 +280,7 @@ function buildVariantCandidate(
     detections: subsetDet.length,
     apparentMagnitude: latestPt ? latestPt.magpsf : null,
     apparentMagnitudeBand: latestPt ? latestPt.band : null,
+    excludeSimbadSnFromRejection: true,
     scoutMetrics: null,
     ztfMetrics,
     crossMatch,
@@ -310,7 +312,6 @@ function buildVariantCandidate(
   const ssoRule = skeptic.rules.find((r) => r.id === 'solar_system_match')
   const magRule = skeptic.rules.find((r) => r.id === 'magnitude_plausibility')
 
-  // Triage decision as a genuine, uncatalogued extragalactic/transient candidate (without penalizing t0 for ndet=1)
   const triagedAsTransientCandidate =
     rbRule?.status !== 'FLAG' &&
     catRule?.status !== 'FLAG' &&
@@ -350,7 +351,7 @@ export default async function handler(req: any, res: any) {
 
   try {
     const items = (Array.isArray(req.body?.items) ? req.body.items : []) as BenchmarkSeedItem[]
-    const slice = items.slice(0, 4) // Keep each invocation tiny (2-4 objects) to avoid Vercel Hobby timeouts
+    const slice = items.slice(0, 4)
     if (slice.length === 0) {
       return res.status(400).json({ ok: false, error: 'No benchmark items provided' })
     }
@@ -358,7 +359,7 @@ export default async function handler(req: any, res: any) {
     const detPayloads = await Promise.all(
       slice.map(async (seed) => {
         const detUrl = `https://api.alerce.online/ztf/v1/objects/${encodeURIComponent(seed.oid)}/detections`
-        const raw = await fetchJsonTimeout<unknown>(detUrl, 3200)
+        const raw = await fetchJsonTimeout<unknown>(detUrl, 5500, 1)
         const sorted = Array.isArray(raw)
           ? (raw as ALeRCEDetectionRow[])
               .filter((d) => typeof d.mjd === 'number' && typeof d.magpsf === 'number' && typeof d.ra === 'number' && typeof d.dec === 'number')
@@ -381,7 +382,7 @@ export default async function handler(req: any, res: any) {
     const valid = detPayloads.filter((x): x is NonNullable<typeof x> => x !== null)
     const crossMatchMap = await runBatchCrossMatch(
       valid.map((v) => ({ id: v.seed.oid, ra: v.firstRa, dec: v.firstDec, epochIso: v.firstEpochIso })),
-      { maxBudgetMs: 9000, concurrency: 2, spacingMs: 60, timeoutMs: 7500 },
+      { maxBudgetMs: 9000, concurrency: 2, spacingMs: 50, timeoutMs: 6500 },
     )
 
     const evaluated: BacktestEvaluatedObject[] = valid.map((v) => {
