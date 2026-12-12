@@ -130,20 +130,21 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
   }
 
   if (input.archive === 'NASA JPL Scout') {
-    rules.push({ id: 'solar_system_match', label: 'Known Solar System Object (ALeRCE MPC + SkyBoT)', status: 'N/A', value: 'N/A (NEOCP unconfirmed)', threshold: 'ZTF alerts only', detail: 'Already unconfirmed MPC NEOCP tracklet.', evidenceUrl: input.evidence.explorerUrl })
+    rules.push({ id: 'solar_system_match', label: 'Known Solar System Object (ALeRCE t0 MPC + SkyBoT)', status: 'N/A', value: 'N/A (NEOCP unconfirmed)', threshold: 'ZTF alerts only', detail: 'Already unconfirmed MPC NEOCP tracklet.', evidenceUrl: input.evidence.explorerUrl })
   } else {
-    const ssDist = input.ztfMetrics?.ssDistArcsec ?? null; const ssName = input.ztfMetrics?.ssName ?? null
+    const ssDist = input.ztfMetrics?.ssDistArcsec ?? null; const ssName = input.ztfMetrics?.ssName ?? null; const ssMag = input.ztfMetrics?.ssMag ?? null
     const alerceHasSso = ssDist !== null && ssDist >= 0 && ssDist <= 30 && ssName && ssName !== 'null'
     const skybotHasSso = skybot.status === 'match'
+    const ssInfo = `t0 ssdistnr=${ssDist ?? 'none'}${ssMag != null ? `, ssmagnr=${ssMag}` : ''}${ssName ? `, ssnamenr=${ssName}` : ''}`
     if (alerceHasSso || skybotHasSso) {
       const parts: string[] = []
-      if (alerceHasSso) parts.push(`ALeRCE MPC: ${ssName} (${ssDist.toFixed(2)}")`)
+      if (alerceHasSso) parts.push(`ALeRCE MPC: ${ssName} (${ssDist.toFixed(2)}", mag=${ssMag ?? 'n/a'})`)
       if (skybotHasSso && skybot.matches[0]) parts.push(`SkyBoT: ${skybot.matches[0].name} (${skybot.matches[0].sepArcsec}")`)
-      rules.push({ id: 'solar_system_match', label: 'Known Solar System Object (ALeRCE MPC + SkyBoT)', status: 'FLAG', value: parts.join(' · '), threshold: 'No known SSO in 30"', detail: `Known Solar System body: ${parts.join('; ')}.`, evidenceUrl: skybot.queryUrl })
+      rules.push({ id: 'solar_system_match', label: 'Known Solar System Object (ALeRCE t0 MPC + SkyBoT)', status: 'FLAG', value: parts.join(' · '), threshold: 'No known SSO in 30"', detail: `${ssInfo} | ${parts.join('; ')}`, evidenceUrl: skybot.queryUrl })
     } else if (skybot.status === 'not_run' && !input.ztfMetrics?.detectionsFetched) {
-      rules.push({ id: 'solar_system_match', label: 'Known Solar System Object (ALeRCE MPC + SkyBoT)', status: 'NOT_RUN', value: `not run (${skybot.reason ?? 'skybot_not_run'})`, threshold: 'No known SSO in 30"', detail: 'Could not verify SSO match.', evidenceUrl: skybot.queryUrl })
+      rules.push({ id: 'solar_system_match', label: 'Known Solar System Object (ALeRCE t0 MPC + SkyBoT)', status: 'NOT_RUN', value: `not run (${skybot.reason ?? 'skybot_not_run'})`, threshold: 'No known SSO in 30"', detail: 'Could not verify SSO match.', evidenceUrl: skybot.queryUrl })
     } else {
-      rules.push({ id: 'solar_system_match', label: 'Known Solar System Object (ALeRCE MPC + SkyBoT)', status: 'PASS', value: `${input.ztfMetrics?.detectionsFetched ? 'ALeRCE MPC: none' : 'ALeRCE MPC: n/a'} · ${skybot.status === 'no_match' ? 'SkyBoT 30": 0' : `SkyBoT: ${skybot.reason ?? 'not_run'}`}`, threshold: 'No known SSO in 30"', detail: 'No known asteroid matched.', evidenceUrl: skybot.queryUrl })
+      rules.push({ id: 'solar_system_match', label: 'Known Solar System Object (ALeRCE t0 MPC + SkyBoT)', status: 'PASS', value: `${ssInfo} · ${skybot.status === 'no_match' ? 'SkyBoT 30": 0' : `SkyBoT: ${skybot.reason ?? 'not_run'}`}`, threshold: 'No known SSO in 30"', detail: 'No known asteroid matched.', evidenceUrl: skybot.queryUrl })
     }
   }
 
@@ -180,7 +181,7 @@ export function evaluateSkepticRules(input: SkepticInput): SkepticEvaluation {
     const rbTerm = Math.round(rb * 30)
     const detTerm = input.isFirstAlertVariant ? 0 : isLongLivedVariable ? 4 : Math.min(15, input.detections * 2)
     const catAdj = hasRejectableMatch ? -14 : (simbad.status === 'no_match' || ignoredTransientMatches.length > 0) && gaia.status === 'no_match' ? 10 : 0
-    scoreBreakdown.push({ label: 'Base ZTF', points: 10 }, { label: rfProb !== null && rfProb !== undefined ? `Novelty` : 'Early alert (no LC)', points: noveltyTerm }, { label: `${rbFieldUsed !== 'NONE' ? rbFieldUsed : 'RB'} (${rb.toFixed(2)}) × 30`, points: rbTerm }, { label: input.isFirstAlertVariant ? 'Detections (t0 neutral)' : isLongLivedVariable ? 'Long-lived var' : `Detections (${input.detections})`, points: detTerm }, { label: 'Persistent catalog', points: catAdj }, { label: `Mag (${mag ?? 'n/a'})`, points: magAdj })
+    scoreBreakdown.push({ label: 'Base ZTF', points: 10 }, { label: rfProb !== null && rfProb !== undefined ? 'Novelty' : 'Early alert (no LC)', points: noveltyTerm }, { label: `${rbFieldUsed !== 'NONE' ? rbFieldUsed : 'RB'} (${rb.toFixed(2)}) × 30`, points: rbTerm }, { label: input.isFirstAlertVariant ? 'Detections (t0 neutral)' : isLongLivedVariable ? 'Long-lived var' : `Detections (${input.detections})`, points: detTerm }, { label: 'Persistent catalog', points: catAdj }, { label: `Mag (${mag ?? 'n/a'})`, points: magAdj })
     heuristicScore = Math.max(0, Math.min(100, 10 + noveltyTerm + rbTerm + detTerm + catAdj + magAdj))
     heuristicFormula = `clamp(0..100, 10 + ${noveltyTerm} + ${rbTerm} + ${detTerm} + ${catAdj} + ${magAdj})`
   }
