@@ -1022,7 +1022,6 @@ export default function App() {
                : `Sample n = ${tokenStats.objectsExplained} ($0.00 actual on free tier)`}
              </div> 
                             </div>
-                 </div>
                 </section>
 
         <section
