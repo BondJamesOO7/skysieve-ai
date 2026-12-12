@@ -103,7 +103,7 @@ async function fetchTextTimeout(url: string, timeoutMs = 4500): Promise<string |
   try {
     const res = await fetch(url, {
       signal: controller.signal,
-      headers: { 'User-Agent': 'SkySieve-AI/0.4-Backtest' },
+      headers: { 'User-Agent': 'SkySieve-AI/0.5-Backtest' },
     })
     if (!res.ok) return null
     return await res.text()
@@ -120,7 +120,7 @@ async function fetchJsonTimeout<T>(url: string, timeoutMs = 3200): Promise<{ ok:
   try {
     const res = await fetch(url, {
       signal: controller.signal,
-      headers: { 'User-Agent': 'SkySieve-AI/0.4-Backtest' },
+      headers: { 'User-Agent': 'SkySieve-AI/0.5-Backtest' },
     })
     if (!res.ok) return { ok: false, status: res.status, data: null }
     return { ok: true, status: res.status, data: (await res.json()) as T }
@@ -225,6 +225,7 @@ function buildVariantCandidate(
     isdiffpos: typeof d.isdiffpos === 'number' ? d.isdiffpos : null,
   }))
 
+  const firstDet = allSortedDet[0]
   const latestInWindow = subsetDet[subsetDet.length - 1]
   const latestPt = lightCurve[lightCurve.length - 1] ?? null
   const rbValues = subsetDet.map((d) => d.rb).filter((v): v is number => typeof v === 'number')
@@ -274,11 +275,11 @@ function buildVariantCandidate(
 
   const skeptic = evaluateSkepticRules({
     id: seed.oid,
+    iauId: seed.iauId,
     archive: 'ZTF / ALeRCE',
     detections: subsetDet.length,
     apparentMagnitude: latestPt ? latestPt.magpsf : null,
     apparentMagnitudeBand: latestPt ? latestPt.band : null,
-    excludeSimbadSnFromRejection: true,
     scoutMetrics: null,
     ztfMetrics,
     crossMatch,
@@ -323,6 +324,10 @@ function buildVariantCandidate(
     variant,
     truncatedDetections: subsetDet.length,
     totalDetectionsAvailable: allSortedDet.length,
+    t0Mjd: typeof firstDet.mjd === 'number' ? Number(firstDet.mjd.toFixed(5)) : null,
+    t0Candid: firstDet.candid ? String(firstDet.candid) : null,
+    rbFieldUsed: skeptic.rbFieldUsed,
+    rbThresholdUsed: skeptic.rbThresholdUsed,
     triagedAsTransientCandidate,
     simbadTypeMatch,
     simbadMatchedOtype: simbadOtype,
@@ -357,9 +362,9 @@ export default async function handler(req: any, res: any) {
     const detPayloads = await Promise.all(
       slice.map(async (seed) => {
         const detUrl = `https://api.alerce.online/ztf/v1/objects/${encodeURIComponent(seed.oid)}/detections`
-        const resDet = await fetchJsonTimeout<unknown>(detUrl, 3200)
+        const resDet = await fetchJsonTimeout<unknown>(detUrl, 3400)
         if (!resDet.ok) {
-          skipped.push({ oid: seed.oid, reason: resDet.status ? `ALeRCE HTTP ${resDet.status}` : 'ALeRCE timeout (>3.2s)' })
+          skipped.push({ oid: seed.oid, reason: resDet.status ? `ALeRCE HTTP ${resDet.status}` : 'ALeRCE timeout (>3.4s)' })
           return null
         }
         const sorted = Array.isArray(resDet.data)
@@ -385,11 +390,12 @@ export default async function handler(req: any, res: any) {
     )
 
     const valid = detPayloads.filter((x): x is NonNullable<typeof x> => x !== null)
+    // Skip Gaia inside /api/backtest batch; client calls dedicated /api/gaia (15-20s) per object
     const crossMatchMap =
       valid.length > 0
         ? await runBatchCrossMatch(
             valid.map((v) => ({ id: v.seed.oid, ra: v.firstRa, dec: v.firstDec, epochIso: v.firstEpochIso })),
-            { maxBudgetMs: 3200, concurrency: 2, spacingMs: 30, timeoutMs: 3000 },
+            { maxBudgetMs: 4200, concurrency: 2, spacingMs: 30, timeoutMs: 3800, skipGaia: true },
           )
         : new Map()
 
