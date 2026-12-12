@@ -254,16 +254,23 @@ export async function runBatchCrossMatch(
       const cached = crossMatchCache.get(key)
       if (cached && cached.expiresAt > Date.now()) { results.set(item.id, cached.bundle); continue }
       const sUrls = buildSimbadUrls(item.ra, item.dec); const gUrls = buildGaiaUrls(item.ra, item.dec, 1)
-      const [simbad, skybot] = await Promise.all([
+      const [simbad, skybot, gaiaDirect] = await Promise.all([
         simbadRl ? Promise.resolve<CatalogQueryResult<SimbadMatch>>({ catalog: 'SIMBAD', status: 'not_run', reason: 'skipped_after_rate_limit', radiusArcsec: STAR_RADIUS_ARCSEC, queryUrl: sUrls.idiaTapUrl, browserUrl: sUrls.harvardWebUrl, queriedAtUtc: null, matchCount: 0, matches: [], rawSummary: 'Not run (rate limit)', attempts: [] }) : querySimbad(item.ra, item.dec, timeoutMs),
         querySkybot(item.ra, item.dec, item.epochIso, timeoutMs, skipGaia ? 1 : 0),
+        skipGaia ? Promise.resolve<CatalogQueryResult<GaiaMatch> | null>(null) : queryGaiaOnly(item.ra, item.dec, timeoutMs, []),
       ])
       if (simbad.reason?.startsWith('rate_limited')) simbadRl = true
-      const gaia: CatalogQueryResult<GaiaMatch> = skipGaia
-        ? (extractGaiaIdFromSimbad(simbad.matches).length > 0
-            ? { catalog: 'Gaia DR3', status: 'match', radiusArcsec: STAR_RADIUS_ARCSEC, queryUrl: gUrls.queryUrl, browserUrl: gUrls.browserUrl, queriedAtUtc: new Date().toISOString(), matchCount: extractGaiaIdFromSimbad(simbad.matches).length, matches: extractGaiaIdFromSimbad(simbad.matches), rawSummary: 'Reused from SIMBAD', attempts: [] }
-            : { catalog: 'Gaia DR3', status: 'not_run', reason: 'pending_dedicated_gaia_call', radiusArcsec: STAR_RADIUS_ARCSEC, queryUrl: gUrls.queryUrl, browserUrl: gUrls.browserUrl, queriedAtUtc: null, matchCount: 0, matches: [], rawSummary: 'Pending /api/gaia', attempts: [] })
-        : await queryGaiaOnly(item.ra, item.dec, timeoutMs, simbad.matches)
+      const gaiaIdsFromSimbad = extractGaiaIdFromSimbad(simbad.matches)
+      let gaia: CatalogQueryResult<GaiaMatch>
+      if (gaiaDirect === null) {
+        gaia = gaiaIdsFromSimbad.length > 0
+          ? { catalog: 'Gaia DR3', status: 'match', radiusArcsec: STAR_RADIUS_ARCSEC, queryUrl: gUrls.queryUrl, browserUrl: gUrls.browserUrl, queriedAtUtc: new Date().toISOString(), matchCount: gaiaIdsFromSimbad.length, matches: gaiaIdsFromSimbad, rawSummary: 'Reused from SIMBAD', attempts: [] }
+          : { catalog: 'Gaia DR3', status: 'not_run', reason: 'pending_dedicated_gaia_call', radiusArcsec: STAR_RADIUS_ARCSEC, queryUrl: gUrls.queryUrl, browserUrl: gUrls.browserUrl, queriedAtUtc: null, matchCount: 0, matches: [], rawSummary: 'Pending /api/gaia', attempts: [] }
+      } else if (gaiaDirect.status === 'not_run' && gaiaIdsFromSimbad.length > 0) {
+        gaia = { ...gaiaDirect, status: 'match', reason: undefined, queriedAtUtc: new Date().toISOString(), matchCount: gaiaIdsFromSimbad.length, matches: gaiaIdsFromSimbad, rawSummary: `${gaiaIdsFromSimbad.map((m) => `Gaia DR3 ${m.sourceId} (${m.sepArcsec}\")`).join('; ')} [reused from SIMBAD]` }
+      } else {
+        gaia = gaiaDirect
+      }
       const bundle: CrossMatchBundle = { simbad, gaia, skybot }
       if (simbad.status !== 'not_run' && gaia.status !== 'not_run') crossMatchCache.set(key, { expiresAt: Date.now() + CACHE_TTL_MS, bundle })
       results.set(item.id, bundle)
