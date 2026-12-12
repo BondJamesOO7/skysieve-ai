@@ -700,6 +700,7 @@ export default function App() {
           ).length,
           crossMatchRanCount,
           crossMatchUnavailableCount: ztfCandidates.length - crossMatchRanCount,
+          longLivedVariableCount: ztfCandidates.filter((c) => c.skeptic.isLongLivedVariable).length,
         },
         candidates,
       }
@@ -973,9 +974,14 @@ export default function App() {
         <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 12 }}>
           <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <Database size={14} color="#38bdf8" /> <span>Candidates Scanned</span>
+              <Database size={14} color="#38bdf8" /> <span>Candidates &amp; Sky Spread</span>
             </div>
             <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#fff' }}>{data?.batchStats.objectsScanned ?? '—'}</div>
+            {data && (
+              <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2, fontFamily: 'monospace' }}>
+                {data.batchStats.skySpread.regionsQueried} ZTF regions · ΔRA {data.batchStats.skySpread.raSpanDeg}° · ΔDec {data.batchStats.skySpread.decSpanDeg}°
+              </div>
+            )}
           </div>
 
           <div style={{ borderRadius: 16, border: '1px solid rgba(251, 191, 36, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
@@ -983,6 +989,11 @@ export default function App() {
               <AlertTriangle size={14} color="#fbbf24" /> <span>High Heuristic Priority (&ge;75)</span>
             </div>
             <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#fbbf24' }}>{data?.batchStats.highPriorityHeuristic ?? '—'}</div>
+            {data && (
+              <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2, fontFamily: 'monospace' }}>
+                Long-lived variables (&ge;15 dets): {data.batchStats.longLivedVariableCount}
+              </div>
+            )}
           </div>
 
           <div style={{ borderRadius: 16, border: '1px solid rgba(52, 211, 153, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
@@ -1091,7 +1102,7 @@ export default function App() {
 
             {loading ? (
               <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15,23,42,0.5)', padding: 48, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
-                <Loader2 size={18} style={{ display: 'inline', marginRight: 8 }} /> Querying Scout, ALeRCE, SIMBAD, Gaia DR3 &amp; SkyBoT...
+                <Loader2 size={18} style={{ display: 'inline', marginRight: 8 }} /> Querying Scout, Multi-Region ALeRCE, SIMBAD, Gaia DR3 &amp; SkyBoT...
               </div>
             ) : candidates.length === 0 ? (
               <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15,23,42,0.5)', padding: 32, textAlign: 'center', color: '#94a3b8', fontSize: 12 }}>
@@ -1141,6 +1152,11 @@ export default function App() {
                           >
                             Heuristic {item.skeptic.heuristicScore}/100
                           </span>
+                          {item.skeptic.isLongLivedVariable && (
+                            <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 6px', borderRadius: 6, background: 'rgba(168, 85, 247, 0.2)', color: '#d8b4fe' }}>
+                              Long-lived variable, not a new transient
+                            </span>
+                          )}
                           {faintWarning && (
                             <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 6px', borderRadius: 6, background: 'rgba(244, 63, 94, 0.18)', color: '#fda4af' }}>
                               V &gt; 22 (faint/faded)
@@ -1161,8 +1177,8 @@ export default function App() {
                         ) : (
                           <span>
                             ZTF {item.ztfMetrics?.rfClass ?? 'alert'} (RF {item.ztfMetrics?.rfProb !== null && item.ztfMetrics?.rfProb !== undefined ? `${Math.round(item.ztfMetrics.rfProb * 100)}%` : 'n/a'}) ·{' '}
-                            {item.detections} dets · {item.apparentMagnitudeBand ?? 'mag'}={item.apparentMagnitude ?? 'n/a'} · median DRB{' '}
-                            {item.ztfMetrics?.medianDrb?.toFixed(2) ?? 'n/a'}
+                            {item.detections} dets · {item.apparentMagnitudeBand ?? 'mag'}={item.apparentMagnitude ?? 'n/a'} · {item.skeptic.rbFieldUsed}{' '}
+                            {(item.skeptic.rbFieldUsed === 'DRB' ? item.ztfMetrics?.medianDrb : item.ztfMetrics?.medianRb)?.toFixed(2) ?? 'n/a'}
                           </span>
                         )}
                       </div>
@@ -1236,16 +1252,16 @@ export default function App() {
           <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12, lineHeight: 1.65, color: '#94a3b8' }}>
             <li>
               <strong style={{ color: '#e2e8f0' }}>Upstream Dependency:</strong> SkySieve AI prioritizes candidates already published by{' '}
-              <strong>NASA JPL CNEOS Scout</strong> and <strong>ZTF / ALeRCE</strong>; consecutive single-epoch ZTF detections in the same field near the ecliptic are often known asteroids (checked via ALeRCE <code style={{ color: '#7dd3fc' }}>ssdistnr</code> and IMCCE SkyBoT).
+              <strong>NASA JPL CNEOS Scout</strong> and <strong>ZTF / ALeRCE</strong> (sampled across 4 sky regions + 14-day discovery window). Objects with &ge;15 detections are flagged as long-lived variables rather than new transients.
             </li>
             <li>
               <strong style={{ color: '#e2e8f0' }}>No Discovery Confirmation or MPC Submission:</strong> Cannot confirm discoveries, prove physical reality, or submit astrometry to the Minor Planet Center (MPC).
             </li>
             <li>
-              <strong style={{ color: '#e2e8f0' }}>Catalog &amp; Ephemeris Scope:</strong> SIMBAD &amp; Gaia DR3 (3″) + SkyBoT (30″) run only on stationary ZTF alerts and are marked <code style={{ color: '#7dd3fc' }}>N/A</code> for moving Scout NEOCP tracklets. The +12h Scout position is a <strong>linear extrapolation</strong> from Mode E instantaneous rates without +12h covariance propagation.
+              <strong style={{ color: '#e2e8f0' }}>Catalog &amp; Known-Object Rule:</strong> SIMBAD &amp; Gaia DR3 (3″) + SkyBoT (30″) run only on stationary ZTF alerts and are marked <code style={{ color: '#7dd3fc' }}>N/A</code> for moving Scout tracklets. SIMBAD rejects only persistent astrophysical types (stars, galaxies, AGN/QSO, CV, variables) and ignores <code style={{ color: '#7dd3fc' }}>SN*</code>/transient types or the target&apos;s own ZTF/TNS ID. Separate Real/Bogus thresholds apply: <code style={{ color: '#7dd3fc' }}>DRB &ge; 0.50</code> vs legacy <code style={{ color: '#7dd3fc' }}>RB &ge; 0.30</code>.
             </li>
             <li>
-              <strong style={{ color: '#e2e8f0' }}>Benchmark &amp; Cost Telemetry Policy:</strong> Dollar figures are estimated at paid Flash rates ($0.00 actual spend on free tier); projections are disabled until at least <strong>n = 100</strong> measured LLM explanations are logged. Optional Vision Stamp Experiment evaluates real vs. artifact cutouts directly from ALeRCE PNG stamps.
+              <strong style={{ color: '#e2e8f0' }}>Benchmark &amp; Cost Telemetry Policy:</strong> Dollar figures are estimated at paid Flash rates ($0.00 actual spend on free tier); projections are disabled until at least <strong>n = 100</strong> measured LLM explanations are logged.
             </li>
           </ul>
         </section>
