@@ -119,20 +119,6 @@ export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { obs
   const [visionRunning, setVisionRunning] = useState(false); const [visionResults, setVisionResults] = useState<Record<string, VisionTriageResponse>>({})
   const [visionStats, setVisionStats] = useState<{ available: number; unavailable: number } | null>(null); const [visionNotice, setVisionNotice] = useState<string | null>(null)
 
-  const loadStaticCohort = async (mode: 'dev' | 'holdout') => {
-    setCohortMode(mode); setError(null); setSkippedLog([])
-    const url = mode === 'dev' ? '/data/benchmark-dev.json' : '/data/benchmark-holdout.json'
-    try {
-      const res = await fetch(url); if (!res.ok) throw new Error(`HTTP ${res.status} on ${url}`)
-      const j = (await res.json()) as StaticSnapshotJson
-      setSeedList(j.seedList ?? []); setDatasetVersion(j.version); setRulesVersion(j.rulesVersion || 'rules-v2.0.0-frozen')
-      setEvaluated(j.evaluatedObjects ?? []); setVisionResults(j.visionResults ?? {})
-      setSnapshotStatus(j.evaluatedObjects?.length > 0 ? `Static JSON loaded (${j.evaluatedObjects.length} objects @ ${j.generatedAtUtc?.slice(0, 16) ?? 'n/a'})` : `Static manifest loaded (${j.seedList?.length ?? 0} seed IDs)`)
-    } catch (e) { setError(e instanceof Error ? e.message : 'Load failed') }
-  }
-
-  useEffect(() => { void loadStaticCohort('dev') }, [])
-
   const buildHoldoutCohort = async () => {
     setSeeding(true); setError(null)
     try {
@@ -141,13 +127,31 @@ export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { obs
       const j = (await res.json()) as { ok: boolean; rulesVersion?: string; items?: BenchmarkSeedItem[] }
       if (j.ok && j.items && j.items.length > 0) {
         setCohortMode('holdout'); setSeedList(j.items); setDatasetVersion(`holdout-v2.0.0-${j.items.length}`); setRulesVersion(j.rulesVersion || 'rules-v2.0.0-frozen')
-        setEvaluated([]); setSkippedLog([]); setVisionResults({}); setSnapshotStatus(`New holdout built (${j.items.length} objects, 0 dev overlap)`)
+        setEvaluated([]); setSkippedLog([]); setVisionResults({}); setSnapshotStatus(`New holdout cohort ready (${j.items.length} objects, 0 dev overlap) — click Run Live!`)
       } else setError('Could not build holdout cohort.')
     } catch (e) { setError(e instanceof Error ? e.message : 'Seed failed') } finally { setSeeding(false) }
   }
 
+  const loadStaticCohort = async (mode: 'dev' | 'holdout') => {
+    setCohortMode(mode); setError(null); setSkippedLog([])
+    const url = mode === 'dev' ? '/data/benchmark-dev.json' : '/data/benchmark-holdout.json'
+    try {
+      const res = await fetch(url); if (!res.ok) throw new Error(`HTTP ${res.status} on ${url}`)
+      const j = (await res.json()) as StaticSnapshotJson
+      if (mode === 'holdout' && (!j.seedList || j.seedList.length === 0) && (!j.evaluatedObjects || j.evaluatedObjects.length === 0)) {
+        await buildHoldoutCohort()
+        return
+      }
+      setSeedList(j.seedList ?? []); setDatasetVersion(j.version); setRulesVersion(j.rulesVersion || 'rules-v2.0.0-frozen')
+      setEvaluated(j.evaluatedObjects ?? []); setVisionResults(j.visionResults ?? {})
+      setSnapshotStatus(j.evaluatedObjects?.length > 0 ? `Static JSON loaded (${j.evaluatedObjects.length} evaluated @ ${j.generatedAtUtc?.slice(0, 16) ?? 'n/a'})` : `Manifest loaded (${j.seedList?.length ?? 0} IDs ready) — click Run Live (${j.seedList?.length ?? 0}) to evaluate`)
+    } catch (e) { setError(e instanceof Error ? e.message : 'Load failed') }
+  }
+
+  useEffect(() => { void loadStaticCohort('dev') }, [])
+
   const runLiveBacktest = async () => {
-    if (seedList.length === 0) { setError('Seed list empty. Click "Build Holdout (50/Class)" first.'); return }
+    if (seedList.length === 0) { setError('Seed list empty. Click "Build NEW Holdout (50/Class)" first.'); return }
     setRunning(true); setAbortFlag(false); setError(null); setEvaluated([]); setSkippedLog([]); setVisionResults({}); setVisionStats(null)
     setSnapshotStatus(`Running live (${cohortMode.toUpperCase()})...`)
     let done = 0; let failed = 0; const collected: BacktestEvaluatedObject[] = []
@@ -218,13 +222,12 @@ export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { obs
     a.download = cohortMode === 'holdout' ? 'benchmark-holdout.json' : 'benchmark-dev.json'; a.click()
   }
 
-  const mT0 = computeAstrophysicalMetrics(evaluated, (o) => o.firstAlert)
-  const m72 = computeAstrophysicalMetrics(evaluated, (o) => o.first3Days)
+  const seedCounts = seedList.reduce<Record<string, number>>((acc, s) => { acc[s.expectedClass] = (acc[s.expectedClass] || 0) + 1; return acc }, {})
+  const mT0 = computeAstrophysicalMetrics(evaluated, (o) => o.firstAlert); const m72 = computeAstrophysicalMetrics(evaluated, (o) => o.first3Days)
   const activeM = variantTab === 'first_alert' ? mT0 : m72
   const bogusRows = evaluated.filter((r) => r.seed.expectedClass === 'BOGUS_ARTIFACT')
   const bogusDrbHigh = bogusRows.filter((r) => { const v = r.firstAlert.rbFieldUsed === 'DRB' ? r.firstAlert.candidate.ztfMetrics?.medianDrb : r.firstAlert.candidate.ztfMetrics?.medianRb; return v != null && v >= (r.firstAlert.rbThresholdUsed ?? 0.5) }).length
-  const bogusVisDone = bogusRows.filter((r) => visionResults[r.seed.oid]?.status === 'completed')
-  const bogusVisArt = bogusVisDone.filter((r) => visionResults[r.seed.oid]?.prediction === 'artifact').length
+  const bogusVisDone = bogusRows.filter((r) => visionResults[r.seed.oid]?.status === 'completed'); const bogusVisArt = bogusVisDone.filter((r) => visionResults[r.seed.oid]?.prediction === 'artifact').length
 
   const visEntries = Object.values(visionResults); const visDone = visEntries.filter((v) => v.status === 'completed'); const visUnavail = visEntries.filter((v) => v.status === 'stamp_unavailable').length
   let vTp = 0; let vFp = 0; let vFn = 0; let vTn = 0
@@ -267,6 +270,18 @@ export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { obs
           )}
         </div>
       </div>
+
+      {!running && evaluated.length === 0 && seedList.length > 0 && (
+        <div style={{ borderRadius: 12, background: 'rgba(56,189,248,0.08)', border: '1px solid rgba(56,189,248,0.3)', padding: 12, display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 11 }}>
+          <div>
+            <div style={{ fontWeight: 800, color: '#7dd3fc' }}>Cohort Ready ({cohortMode.toUpperCase()} · {seedList.length} objects queued)</div>
+            <div style={{ color: '#cbd5e1', marginTop: 2, fontFamily: 'monospace', fontSize: 10 }}>
+              SN: {seedCounts.SN ?? 0} · AGN: {seedCounts.AGN ?? 0} · CV/Nova: {seedCounts.CV_STAR ?? 0} · Bogus: {seedCounts.BOGUS_ARTIFACT ?? 0} · Asteroid: {seedCounts.ASTEROID ?? 0}
+            </div>
+          </div>
+          <button type="button" onClick={() => void runLiveBacktest()} style={btn('#38bdf8', '#020617', 'none')}><Play size={13} /><span>Run Live Evaluation Now ({seedList.length})</span></button>
+        </div>
+      )}
 
       {(running || progress.failed > 0) && (
         <div style={{ fontSize: 11, fontFamily: 'monospace', color: progress.failed > 0 ? '#fbbf24' : '#7dd3fc' }}>
