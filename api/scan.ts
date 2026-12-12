@@ -32,6 +32,16 @@ interface ScoutEphFetchResult {
   statusNote: string
 }
 
+interface ALeRCEObjectRow {
+  oid?: string
+  meanra?: number
+  meandec?: number
+  ndet?: number
+  classrf?: string
+  pclassrf?: number
+  lastmjd?: number
+}
+
 interface ALeRCEDetectionRow {
   mjd?: number
   fid?: number
@@ -94,7 +104,7 @@ async function fetchJsonTimeout<T>(url: string, timeoutMs = 3000): Promise<T | n
   try {
     const res = await fetch(url, {
       signal: controller.signal,
-      headers: { 'User-Agent': 'SkySieve-AI/0.3' },
+      headers: { 'User-Agent': 'SkySieve-AI/0.5' },
     })
     if (!res.ok) return null
     return (await res.json()) as T
@@ -111,15 +121,13 @@ async function fetchScoutEphemeris(tdes: string): Promise<ScoutEphFetchResult> {
 
   const url = `https://ssd-api.jpl.nasa.gov/scout.api?tdes=${encodeURIComponent(tdes)}&eph-start=now&n-orbits=200`
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 6500)
+  const timer = setTimeout(() => controller.abort(), 5500)
   try {
     const res = await fetch(url, {
       signal: controller.signal,
-      headers: { 'User-Agent': 'SkySieve-AI/0.3' },
+      headers: { 'User-Agent': 'SkySieve-AI/0.5' },
     })
-    if (!res.ok) {
-      return { median: null, statusNote: `Mode E HTTP ${res.status}` }
-    }
+    if (!res.ok) return { median: null, statusNote: `Mode E HTTP ${res.status}` }
     const json = (await res.json()) as {
       error?: string
       eph?: Array<{
@@ -136,13 +144,9 @@ async function fetchScoutEphemeris(tdes: string): Promise<ScoutEphFetchResult> {
         }
       }>
     }
-    if (json.error) {
-      return { median: null, statusNote: `Mode E error: ${json.error}` }
-    }
+    if (json.error) return { median: null, statusNote: `Mode E error: ${json.error}` }
     const med = json?.eph?.[0]?.median
-    if (!med) {
-      return { median: null, statusNote: 'Mode E returned no eph[0].median' }
-    }
+    if (!med) return { median: null, statusNote: 'Mode E returned no eph[0].median' }
 
     const parsed: ScoutEphMedian = {
       ra: parseRaDegrees(med.ra),
@@ -160,7 +164,7 @@ async function fetchScoutEphemeris(tdes: string): Promise<ScoutEphFetchResult> {
     return result
   } catch (err) {
     const isAbort = err instanceof Error && err.name === 'AbortError'
-    return { median: null, statusNote: isAbort ? 'Mode E request timed out (>6.5s)' : 'Mode E network error' }
+    return { median: null, statusNote: isAbort ? 'Mode E request timed out (>5.5s)' : 'Mode E network error' }
   } finally {
     clearTimeout(timer)
   }
@@ -171,7 +175,7 @@ async function fetchAlerceDetections(oid: string): Promise<ALeRCEDetectionRow[] 
   if (cached && cached.expiresAt > Date.now()) return cached.data
 
   const url = `https://api.alerce.online/ztf/v1/objects/${encodeURIComponent(oid)}/detections`
-  const json = await fetchJsonTimeout<unknown>(url, 2800)
+  const json = await fetchJsonTimeout<unknown>(url, 2600)
   if (!Array.isArray(json)) {
     alerceDetectionsCache.set(oid, { expiresAt: Date.now() + 2 * 60 * 1000, data: null })
     return null
@@ -236,7 +240,7 @@ async function fetchNasaNeoScout(limit = 5): Promise<Omit<SkyCandidate, 'crossMa
       uncP1?: string | number
       elong?: string | number
     }>
-  }>(summaryUrl, 3200)
+  }>(summaryUrl, 3000)
 
   const rows = Array.isArray(json?.data) ? json.data.slice(0, limit) : []
   if (rows.length === 0) return []
@@ -332,27 +336,50 @@ async function fetchNasaNeoScout(limit = 5): Promise<Omit<SkyCandidate, 'crossMa
   })
 }
 
-async function fetchZtfAlerts(limit = 7): Promise<Omit<SkyCandidate, 'crossMatch' | 'skeptic'>[]> {
-  const listUrl = `https://api.alerce.online/ztf/v1/objects/?page=1&page_size=${limit}&order_by=lastmjd&order_mode=DESC`
-  const json = await fetchJsonTimeout<{
-    items?: Array<{
-      oid?: string
-      meanra?: number
-      meandec?: number
-      ndet?: number
-      classrf?: string
-      pclassrf?: number
-      lastmjd?: number
-    }>
-  }>(listUrl, 2800)
+async function fetchZtfMultiRegionAlerts(): Promise<{
+  candidates: Omit<SkyCandidate, 'crossMatch' | 'skeptic'>[]
+  regionsActive: number
+}> {
+  const nowMjd = Date.now() / 86400000 + 40587
+  const recentWindowMjd = Math.floor(nowMjd - 14)
 
-  const items = Array.isArray(json?.items)
-    ? json.items.filter((i) => i?.oid && typeof i.meanra === 'number' && typeof i.meandec === 'number')
-    : []
+  // Query 4 distinct sky regions (10 deg cones) + 1 recent-discovery window (last 14 days)
+  const regionQueries = [
+    `https://api.alerce.online/ztf/v1/objects/?ra=45&dec=20&radius=36000&order_by=lastmjd&order_mode=DESC&page_size=4`,
+    `https://api.alerce.online/ztf/v1/objects/?ra=135&dec=35&radius=36000&order_by=lastmjd&order_mode=DESC&page_size=4`,
+    `https://api.alerce.online/ztf/v1/objects/?ra=225&dec=15&radius=36000&order_by=lastmjd&order_mode=DESC&page_size=4`,
+    `https://api.alerce.online/ztf/v1/objects/?ra=315&dec=-10&radius=36000&order_by=lastmjd&order_mode=DESC&page_size=4`,
+    `https://api.alerce.online/ztf/v1/objects/?firstmjd=${recentWindowMjd}&order_by=lastmjd&order_mode=DESC&page_size=5`,
+  ]
 
-  if (items.length === 0) return []
+  const responses = await Promise.all(
+    regionQueries.map(async (url) => {
+      const json = await fetchJsonTimeout<{ items?: ALeRCEObjectRow[] }>(url, 2600)
+      const items = Array.isArray(json?.items)
+        ? json.items.filter((i) => i?.oid && typeof i.meanra === 'number' && typeof i.meandec === 'number')
+        : []
+      return { url, items }
+    }),
+  )
 
-  return mapWithConcurrency(items, 4, async (item) => {
+  const regionsActive = responses.filter((r) => r.items.length > 0).length
+  const seenOids = new Set<string>()
+  const picked: Array<{ item: ALeRCEObjectRow; sourceUrl: string }> = []
+
+  // Round-robin across sky regions/windows so no single field dominates
+  for (let round = 0; round < 3 && picked.length < 8; round++) {
+    for (const r of responses) {
+      if (picked.length >= 8) break
+      const row = r.items[round]
+      if (!row?.oid) continue
+      const oid = String(row.oid)
+      if (seenOids.has(oid)) continue
+      seenOids.add(oid)
+      picked.push({ item: row, sourceUrl: r.url })
+    }
+  }
+
+  const candidates = await mapWithConcurrency(picked, 4, async ({ item, sourceUrl }) => {
     const oid = String(item.oid)
     const ra = Number(item.meanra!.toFixed(5))
     const dec = Number(item.meandec!.toFixed(5))
@@ -360,11 +387,10 @@ async function fetchZtfAlerts(limit = 7): Promise<Omit<SkyCandidate, 'crossMatch
     const rfClass = item.classrf ? String(item.classrf).toUpperCase() : null
     const rfProb = typeof item.pclassrf === 'number' ? Number(item.pclassrf.toFixed(3)) : null
     const mjd = typeof item.lastmjd === 'number' ? item.lastmjd : null
-    const isoTimestamp =
+    const isoDate =
       mjd !== null
-        ? new Date((mjd - 40587) * 86400 * 1000).toISOString().slice(0, 19) + 'Z'
-        : new Date().toISOString()
-    const isoDate = isoTimestamp.replace('T', ' ').slice(0, 16) + ' UTC'
+        ? new Date((mjd - 40587) * 86400 * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC'
+        : 'Unknown epoch'
 
     const detRows = await fetchAlerceDetections(oid)
     const detectionsFetched = detRows !== null
@@ -388,9 +414,7 @@ async function fetchZtfAlerts(limit = 7): Promise<Omit<SkyCandidate, 'crossMatch
     const drbValues = (detRows ?? []).map((d) => d.drb).filter((v): v is number => typeof v === 'number')
     const diffFlags = (detRows ?? []).map((d) => d.isdiffpos).filter((v): v is number => typeof v === 'number')
     const posDiffFraction =
-      diffFlags.length > 0
-        ? Number((diffFlags.filter((v) => v === 1).length / diffFlags.length).toFixed(3))
-        : null
+      diffFlags.length > 0 ? Number((diffFlags.filter((v) => v === 1).length / diffFlags.length).toFixed(3)) : null
     const scatter = detRows ? computeScatterArcsec(detRows) : null
 
     const rawSsDist = toFiniteNumber(latestRow?.ssdistnr)
@@ -415,7 +439,7 @@ async function fetchZtfAlerts(limit = 7): Promise<Omit<SkyCandidate, 'crossMatch
 
     return {
       id: oid,
-      archive: 'ZTF / ALeRCE',
+      archive: 'ZTF / ALeRCE' as const,
       classification: rfClass ?? 'UNCLASSIFIED ZTF ALERT',
       ra,
       dec,
@@ -440,7 +464,7 @@ async function fetchZtfAlerts(limit = 7): Promise<Omit<SkyCandidate, 'crossMatch
       lightCurve,
       motion,
       evidence: {
-        apiSummaryUrl: listUrl,
+        apiSummaryUrl: sourceUrl,
         apiEphemerisUrl: null,
         detectionsApiUrl: `https://api.alerce.online/ztf/v1/objects/${encodeURIComponent(oid)}/detections`,
         probabilitiesApiUrl: `https://api.alerce.online/ztf/v1/objects/${encodeURIComponent(oid)}/probabilities`,
@@ -448,28 +472,38 @@ async function fetchZtfAlerts(limit = 7): Promise<Omit<SkyCandidate, 'crossMatch
       },
     }
   })
+
+  return { candidates, regionsActive }
+}
+
+function computeSkySpread(candidates: SkyCandidate[], regionsQueried: number) {
+  if (candidates.length === 0) return { regionsQueried, raSpanDeg: 0, decSpanDeg: 0 }
+  const ras = candidates.map((c) => c.ra)
+  const decs = candidates.map((c) => c.dec)
+  const raSpanDeg = Number((Math.max(...ras) - Math.min(...ras)).toFixed(1))
+  const decSpanDeg = Number((Math.max(...decs) - Math.min(...decs)).toFixed(1))
+  return { regionsQueried, raSpanDeg, decSpanDeg }
 }
 
 export default async function handler(req: any, res: any) {
   try {
     const mode = String(req?.query?.mode || 'all')
-    const [nasaRaw, ztfRaw] = await Promise.all([
+    const [nasaRaw, ztfPack] = await Promise.all([
       mode === 'ztf' ? Promise.resolve([]) : fetchNasaNeoScout(5),
-      mode === 'nasa' ? Promise.resolve([]) : fetchZtfAlerts(7),
+      mode === 'nasa' ? Promise.resolve({ candidates: [], regionsActive: 0 }) : fetchZtfMultiRegionAlerts(),
     ])
 
-    // Only run stationary star + SkyBoT batch cross-match on ZTF stationary alerts
     const ztfCrossMatchMap = await runBatchCrossMatch(
-      ztfRaw.map((c) => ({
+      ztfPack.candidates.map((c) => ({
         id: c.id,
         ra: c.ra,
         dec: c.dec,
         epochIso: c.lastSeenUtc.replace(' UTC', ':00Z').replace(' ', 'T'),
       })),
-      { maxBudgetMs: 8000, concurrency: 2, spacingMs: 80 },
+      { maxBudgetMs: 6500, concurrency: 2, spacingMs: 60, timeoutMs: 3800 },
     )
 
-    const rawCombined = [...nasaRaw, ...ztfRaw]
+    const rawCombined = [...nasaRaw, ...ztfPack.candidates]
     const candidates: SkyCandidate[] = rawCombined
       .map((item) => {
         const crossMatch =
@@ -518,10 +552,10 @@ export default async function handler(req: any, res: any) {
       scannedAt: new Date().toISOString(),
       archivesQueried: [
         'NASA JPL CNEOS Scout API (Mode S + Mode E)',
-        'ZTF / ALeRCE v1 API (/objects + /detections incl. ssdistnr)',
-        'SIMBAD (IDIA TAP / Harvard CfA, 3.0" cone — ZTF only)',
-        'Gaia DR3 TAP (ESA / ARI, 3.0" cone — ZTF only)',
-        'IMCCE SkyBoT (30.0" SSO cone — ZTF only)',
+        'ZTF / ALeRCE v1 Multi-Region (4 cones + 14d window)',
+        'SIMBAD (IDIA TAP / Harvard CfA, 3.0" cone)',
+        'Gaia DR3 TAP (NOIRLab / ESA / VizieR, 3.0" cone)',
+        'IMCCE SkyBoT (30.0" SSO cone)',
       ],
       batchStats: {
         objectsScanned: candidates.length,
@@ -529,6 +563,8 @@ export default async function handler(req: any, res: any) {
         noCatalogMatchZtfCount,
         crossMatchRanCount,
         crossMatchUnavailableCount,
+        longLivedVariableCount: ztfCandidates.filter((c) => c.skeptic.isLongLivedVariable).length,
+        skySpread: computeSkySpread(candidates, ztfPack.regionsActive),
         measuredTokensInSweep: 0,
         measuredCostInSweepUsd: 0,
       },
