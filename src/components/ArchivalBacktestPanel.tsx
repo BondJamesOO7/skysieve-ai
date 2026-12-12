@@ -1,744 +1,268 @@
 import { useEffect, useState } from 'react'
 import { ChevronDown, ChevronUp, Download, Eye, ExternalLink, FlaskConical, Loader2, Play, RefreshCw, Square } from 'lucide-react'
 import { evaluateSkepticRules } from '../../api/_lib/skeptic'
-import type {
-  BacktestClass,
-  BacktestEvaluatedObject,
-  BacktestVariantEval,
-  BenchmarkSeedItem,
-  CatalogQueryResult,
-  ExplainResponse,
-  GaiaMatch,
-  SimbadMatch,
-  VisionTriageResponse,
-} from '../../api/_lib/types'
-import { BENCHMARK_VERSION, FIXED_BENCHMARK_ITEMS } from '../data/benchmarkDataset'
-import { PRECOMPUTED_SNAPSHOT, type PrecomputedBenchmarkSnapshot } from '../data/precomputedBenchmark'
+import type { BacktestClass, BacktestEvaluatedObject, BacktestVariantEval, BenchmarkSeedItem, CatalogQueryResult, ExplainResponse, GaiaMatch, SimbadMatch, VisionTriageResponse } from '../../api/_lib/types'
 import type { ObserverLocation } from '../lib/astronomy'
 
-const LOCAL_STORAGE_KEY = 'skysieve_frozen_snapshot_v1'
+interface StaticSnapshotJson {
+  version: string; rulesVersion: string; generatedAtUtc: string | null
+  seedList: BenchmarkSeedItem[]; evaluatedObjects: BacktestEvaluatedObject[]; visionResults: Record<string, VisionTriageResponse>
+}
 
 interface VariantMetrics {
-  n: number
-  tp: number
-  fp: number
-  fn: number
-  tn: number
-  prevalencePct: number | null
-  acceptAllPrecisionPct: number | null
-  precisionPct: number | null
-  precisionCI95: [number, number] | null
-  recallPct: number | null
-  recallCI95: [number, number] | null
-  byClass: Record<
-    BacktestClass,
-    {
-      n: number
-      triagedPositive: number
-      rejected: number
-      simbadTypeMatch: number
-      simbadOtherMatch: number
-      gaiaOk: number
-      skybotOk: number
-    }
-  >
+  n: number; tp: number; fp: number; fn: number; tn: number
+  prevalencePct: number | null; acceptAllPrecisionPct: number | null
+  precisionPct: number | null; precisionCI95: [number, number] | null
+  recallPct: number | null; recallCI95: [number, number] | null
+  byClass: Record<Exclude<BacktestClass, 'BOGUS_ARTIFACT'>, { n: number; triagedPositive: number; rejected: number; simbadTypeMatch: number; gaiaOk: number; skybotOk: number }>
 }
 
 function wilsonCI95(k: number, n: number): [number, number] | null {
   if (n <= 0) return null
-  const z = 1.959964
-  const p = k / n
-  const z2 = z * z
-  const denom = 1 + z2 / n
-  const center = (p + z2 / (2 * n)) / denom
-  const margin = (z * Math.sqrt((p * (1 - p)) / n + z2 / (4 * n * n))) / denom
-  return [Number((Math.max(0, center - margin) * 100).toFixed(1)), Number((Math.min(1, center + margin) * 100).toFixed(1))]
+  const z = 1.959964; const p = k / n; const z2 = z * z; const d = 1 + z2 / n
+  const c = (p + z2 / (2 * n)) / d; const m = (z * Math.sqrt((p * (1 - p)) / n + z2 / (4 * n * n))) / d
+  return [Number((Math.max(0, c - m) * 100).toFixed(1)), Number((Math.min(1, c + m) * 100).toFixed(1))]
 }
 
-function computeVariantMetrics(
-  items: BacktestEvaluatedObject[],
-  pick: (o: BacktestEvaluatedObject) => BacktestEvaluatedObject['firstAlert'],
-): VariantMetrics {
-  const classes: BacktestClass[] = ['SN', 'AGN', 'CV_STAR', 'BOGUS_ARTIFACT', 'ASTEROID']
-  const byClass = Object.fromEntries(
-    classes.map((c) => [
-      c,
-      { n: 0, triagedPositive: 0, rejected: 0, simbadTypeMatch: 0, simbadOtherMatch: 0, gaiaOk: 0, skybotOk: 0 },
-    ]),
-  ) as VariantMetrics['byClass']
+function computeAstrophysicalMetrics(items: BacktestEvaluatedObject[], pick: (o: BacktestEvaluatedObject) => BacktestVariantEval): VariantMetrics {
+  const astroItems = items.filter((r) => r.seed.expectedClass !== 'BOGUS_ARTIFACT')
+  const classes: Array<Exclude<BacktestClass, 'BOGUS_ARTIFACT'>> = ['SN', 'AGN', 'CV_STAR', 'ASTEROID']
+  const byClass = Object.fromEntries(classes.map((c) => [c, { n: 0, triagedPositive: 0, rejected: 0, simbadTypeMatch: 0, gaiaOk: 0, skybotOk: 0 }])) as VariantMetrics['byClass']
+  let tp = 0; let fp = 0; let fn = 0; let tn = 0
 
-  let tp = 0
-  let fp = 0
-  let fn = 0
-  let tn = 0
-
-  for (const row of items) {
-    const v = pick(row)
-    const cls = row.seed.expectedClass
-    const bucket = byClass[cls]
-    bucket.n += 1
-    if (v.triagedAsTransientCandidate) bucket.triagedPositive += 1
-    else bucket.rejected += 1
-
-    if (v.simbadTypeMatch === 'type_match') bucket.simbadTypeMatch += 1
-    if (v.simbadTypeMatch === 'other_match') bucket.simbadOtherMatch += 1
-    if (v.candidate.crossMatch.gaia.status === 'match' || v.candidate.crossMatch.gaia.status === 'no_match') {
-      bucket.gaiaOk += 1
-    }
-    if (v.candidate.crossMatch.skybot.status === 'match' || v.candidate.crossMatch.skybot.status === 'no_match') {
-      bucket.skybotOk += 1
-    }
-
-    const expectedPositive = cls === 'SN'
-    if (expectedPositive && v.triagedAsTransientCandidate) tp += 1
-    else if (!expectedPositive && v.triagedAsTransientCandidate) fp += 1
-    else if (expectedPositive && !v.triagedAsTransientCandidate) fn += 1
+  for (const row of astroItems) {
+    const v = pick(row); const cls = row.seed.expectedClass as Exclude<BacktestClass, 'BOGUS_ARTIFACT'>; const b = byClass[cls]
+    b.n += 1; if (v.triagedAsTransientCandidate) b.triagedPositive += 1; else b.rejected += 1
+    if (v.simbadTypeMatch === 'type_match') b.simbadTypeMatch += 1
+    if (v.candidate.crossMatch.gaia.status === 'match' || v.candidate.crossMatch.gaia.status === 'no_match') b.gaiaOk += 1
+    if (v.candidate.crossMatch.skybot.status === 'match' || v.candidate.crossMatch.skybot.status === 'no_match') b.skybotOk += 1
+    if (cls === 'SN' && v.triagedAsTransientCandidate) tp += 1
+    else if (cls !== 'SN' && v.triagedAsTransientCandidate) fp += 1
+    else if (cls === 'SN' && !v.triagedAsTransientCandidate) fn += 1
     else tn += 1
   }
-
-  const total = items.length
-  const totalPos = tp + fn
-  const prevalencePct = total > 0 ? Number(((totalPos / total) * 100).toFixed(1)) : null
-  const precisionPct = tp + fp > 0 ? Number(((tp / (tp + fp)) * 100).toFixed(1)) : null
-  const recallPct = tp + fn > 0 ? Number(((tp / (tp + fn)) * 100).toFixed(1)) : null
-
-  return {
-    n: total,
-    tp,
-    fp,
-    fn,
-    tn,
-    prevalencePct,
-    acceptAllPrecisionPct: prevalencePct,
-    precisionPct,
-    precisionCI95: wilsonCI95(tp, tp + fp),
-    recallPct,
-    recallCI95: wilsonCI95(tp, tp + fn),
-    byClass,
-  }
+  const n = astroItems.length; const pos = tp + fn
+  const prev = n > 0 ? Number(((pos / n) * 100).toFixed(1)) : null
+  return { n, tp, fp, fn, tn, prevalencePct: prev, acceptAllPrecisionPct: prev, precisionPct: tp + fp > 0 ? Number(((tp / (tp + fp)) * 100).toFixed(1)) : null, precisionCI95: wilsonCI95(tp, tp + fp), recallPct: pos > 0 ? Number(((tp / pos) * 100).toFixed(1)) : null, recallCI95: wilsonCI95(tp, pos), byClass }
 }
 
-function haversineArcsec(ra1Deg: number, dec1Deg: number, ra2Deg: number, dec2Deg: number): number {
-  const toRad = Math.PI / 180
-  const ra1 = ra1Deg * toRad
-  const dec1 = dec1Deg * toRad
-  const ra2 = ra2Deg * toRad
-  const dec2 = dec2Deg * toRad
-  const dRa = ra2 - ra1
-  const dDec = dec2 - dec1
-  const a = Math.sin(dDec / 2) ** 2 + Math.cos(dec1) * Math.cos(dec2) * Math.sin(dRa / 2) ** 2
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)))
-  return Number((((c * 180) / Math.PI) * 3600).toFixed(3))
+const haversineArcsec = (ra1: number, dec1: number, ra2: number, dec2: number) => {
+  const r = Math.PI / 180; const a = Math.sin(((dec2 - dec1) * r) / 2) ** 2 + Math.cos(dec1 * r) * Math.cos(dec2 * r) * Math.sin(((ra2 - ra1) * r) / 2) ** 2
+  return Number((((2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)))) * 180) / Math.PI * 3600).toFixed(3))
 }
 
 async function fetchBrowserGaiaDirect(ra: number, dec: number, prev: CatalogQueryResult<GaiaMatch>): Promise<CatalogQueryResult<GaiaMatch> | null> {
-  const raStr = ra.toFixed(6)
-  const decStr = dec.toFixed(6)
-  const radStr = (3 / 3600).toFixed(9)
+  const raStr = ra.toFixed(6); const decStr = dec.toFixed(6); const radStr = (3 / 3600).toFixed(9)
   const endpoints = [
-    {
-      name: 'Browser -> ESA Gaia TAP',
-      url: `https://gea.esac.esa.int/tap-server/tap/sync?REQUEST=doQuery&LANG=ADQL&FORMAT=json&QUERY=${encodeURIComponent(`SELECT TOP 5 source_id, ra, dec, phot_g_mean_mag, parallax, pmra, pmdec FROM gaiadr3.gaia_source WHERE 1 = CONTAINS(POINT(ra, dec), CIRCLE(${raStr}, ${decStr}, ${radStr}))`)}`,
-    },
-    {
-      name: 'Browser -> NOIRLab Data Lab',
-      url: `https://datalab.noirlab.edu/tap/sync?REQUEST=doQuery&LANG=ADQL&FORMAT=json&QUERY=${encodeURIComponent(`SELECT TOP 5 source_id, ra, dec, phot_g_mean_mag, parallax, pmra, pmdec FROM gaia_dr3.gaia_source WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', ${raStr}, ${decStr}, ${radStr}))`)}`,
-    },
+    { name: 'Browser -> ESA Gaia', url: `https://gea.esac.esa.int/tap-server/tap/sync?REQUEST=doQuery&LANG=ADQL&FORMAT=json&QUERY=${encodeURIComponent(`SELECT TOP 5 source_id, ra, dec, phot_g_mean_mag FROM gaiadr3.gaia_source WHERE 1 = CONTAINS(POINT(ra, dec), CIRCLE(${raStr}, ${decStr}, ${radStr}))`)}` },
+    { name: 'Browser -> NOIRLab', url: `https://datalab.noirlab.edu/tap/sync?REQUEST=doQuery&LANG=ADQL&FORMAT=json&QUERY=${encodeURIComponent(`SELECT TOP 5 source_id, ra, dec, phot_g_mean_mag FROM gaia_dr3.gaia_source WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', ${raStr}, ${decStr}, ${radStr}))`)}` },
   ]
-
   for (const ep of endpoints) {
     try {
-      const controller = new AbortController()
-      const timer = window.setTimeout(() => controller.abort(), 18000)
-      const res = await fetch(ep.url, { signal: controller.signal })
-      window.clearTimeout(timer)
+      const c = new AbortController(); const t = window.setTimeout(() => c.abort(), 18000)
+      const res = await fetch(ep.url, { signal: c.signal }); window.clearTimeout(t)
       if (!res.ok) continue
       const json = (await res.json()) as { metadata?: Array<{ name?: string }>; data?: Array<Array<unknown>> }
-      const cols = Array.isArray(json.metadata) ? json.metadata.map((m) => String(m?.name ?? '')) : []
-      const rows = Array.isArray(json.data) ? json.data : []
-      const matches: GaiaMatch[] = rows
-        .map((row) => {
-          const rec: Record<string, unknown> = {}
-          cols.forEach((col, i) => {
-            rec[col] = row[i]
-          })
-          const mRa = Number(rec.ra)
-          const mDec = Number(rec.dec)
-          const gMag = rec.phot_g_mean_mag !== null && rec.phot_g_mean_mag !== undefined ? Number(rec.phot_g_mean_mag) : null
-          const plx = rec.parallax !== null && rec.parallax !== undefined ? Number(rec.parallax) : null
-          return {
-            sourceId: String(rec.source_id ?? ''),
-            ra: Number.isFinite(mRa) ? mRa : ra,
-            dec: Number.isFinite(mDec) ? mDec : dec,
-            photGMeanMag: gMag !== null && Number.isFinite(gMag) ? Number(gMag.toFixed(3)) : null,
-            parallax: plx !== null && Number.isFinite(plx) ? Number(plx.toFixed(3)) : null,
-            pmra: null,
-            pmdec: null,
-            sepArcsec: Number.isFinite(mRa) && Number.isFinite(mDec) ? haversineArcsec(ra, dec, mRa, mDec) : 0,
-          }
-        })
-        .sort((a, b) => a.sepArcsec - b.sepArcsec)
-
-      return {
-        ...prev,
-        status: matches.length > 0 ? 'match' : 'no_match',
-        reason: undefined,
-        queryUrl: ep.url,
-        browserUrl: ep.url,
-        queriedAtUtc: new Date().toISOString(),
-        matchCount: matches.length,
-        matches,
-        rawSummary:
-          matches.length > 0
-            ? matches.map((m) => `Gaia DR3 ${m.sourceId}${m.photGMeanMag !== null ? ` (G=${m.photGMeanMag.toFixed(2)})` : ''} (${m.sepArcsec}")`).join('; ')
-            : `0 rows within 3.0" (${ep.name})`,
-        attempts: [...prev.attempts, { url: ep.url, httpStatus: res.status, detail: `${ep.name} 200 OK (${matches.length} rows)` }],
-      }
-    } catch {
-      // Try next or fall back
-    }
+      const cols = (json.metadata ?? []).map((m) => String(m?.name ?? ''))
+      const matches: GaiaMatch[] = (json.data ?? []).map((row) => {
+        const rec: Record<string, unknown> = {}; cols.forEach((col, i) => { rec[col] = row[i] })
+        const mRa = Number(rec.ra); const mDec = Number(rec.dec); const gMag = rec.phot_g_mean_mag != null ? Number(rec.phot_g_mean_mag) : null
+        return { sourceId: String(rec.source_id ?? ''), ra: Number.isFinite(mRa) ? mRa : ra, dec: Number.isFinite(mDec) ? mDec : dec, photGMeanMag: gMag !== null && Number.isFinite(gMag) ? Number(gMag.toFixed(3)) : null, parallax: null, pmra: null, pmdec: null, sepArcsec: Number.isFinite(mRa) && Number.isFinite(mDec) ? haversineArcsec(ra, dec, mRa, mDec) : 0 }
+      }).sort((a, b) => a.sepArcsec - b.sepArcsec)
+      return { ...prev, status: matches.length > 0 ? 'match' : 'no_match', reason: undefined, queryUrl: ep.url, browserUrl: ep.url, queriedAtUtc: new Date().toISOString(), matchCount: matches.length, matches, rawSummary: matches.length > 0 ? matches.map((m) => `Gaia DR3 ${m.sourceId} (${m.sepArcsec}")`).join('; ') : `0 rows (${ep.name})`, attempts: [...prev.attempts, { url: ep.url, httpStatus: res.status, detail: `${ep.name} 200 OK` }] }
+    } catch { /* next */ }
   }
   return null
 }
 
-async function resolveDedicatedGaia(
-  ra: number,
-  dec: number,
-  simbadMatches: SimbadMatch[],
-  prevGaia: CatalogQueryResult<GaiaMatch>,
-): Promise<CatalogQueryResult<GaiaMatch>> {
+async function resolveDedicatedGaia(ra: number, dec: number, simbadMatches: SimbadMatch[], prevGaia: CatalogQueryResult<GaiaMatch>) {
   try {
-    const controller = new AbortController()
-    const timer = window.setTimeout(() => controller.abort(), 18000)
-    const res = await fetch('/api/gaia', {
-      method: 'POST',
-      signal: controller.signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ra, dec, simbadMatches }),
-    })
-    window.clearTimeout(timer)
+    const c = new AbortController(); const t = window.setTimeout(() => c.abort(), 18000)
+    const res = await fetch('/api/gaia', { method: 'POST', signal: c.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ra, dec, simbadMatches }) })
+    window.clearTimeout(t)
     if (res.ok) {
       const json = (await res.json()) as { ok: boolean; gaia?: CatalogQueryResult<GaiaMatch> }
-      if (json.ok && json.gaia && json.gaia.status !== 'not_run') {
-        return json.gaia
-      }
-      if (json.ok && json.gaia) {
-        const direct = await fetchBrowserGaiaDirect(ra, dec, json.gaia)
-        return direct ?? json.gaia
-      }
+      if (json.ok && json.gaia && json.gaia.status !== 'not_run') return json.gaia
+      if (json.ok && json.gaia) return (await fetchBrowserGaiaDirect(ra, dec, json.gaia)) ?? json.gaia
     }
-  } catch {
-    // Fallback to browser direct CORS query
-  }
-  const direct = await fetchBrowserGaiaDirect(ra, dec, prevGaia)
-  return direct ?? prevGaia
+  } catch { /* fallback */ }
+  return (await fetchBrowserGaiaDirect(ra, dec, prevGaia)) ?? prevGaia
 }
 
-function reapplyGaiaToVariant(
-  v: BacktestVariantEval,
-  seed: BenchmarkSeedItem,
-  gaia: CatalogQueryResult<GaiaMatch>,
-): BacktestVariantEval {
-  const nextCrossMatch = { ...v.candidate.crossMatch, gaia }
-  const nextSkeptic = evaluateSkepticRules({
-    id: seed.oid,
-    iauId: seed.iauId,
-    archive: 'ZTF / ALeRCE',
-    detections: v.candidate.detections,
-    apparentMagnitude: v.candidate.apparentMagnitude,
-    apparentMagnitudeBand: v.candidate.apparentMagnitudeBand,
-    scoutMetrics: null,
-    ztfMetrics: v.candidate.ztfMetrics,
-    crossMatch: nextCrossMatch,
-    evidence: v.candidate.evidence,
+function reapplyGaiaToVariant(v: BacktestVariantEval, seed: BenchmarkSeedItem, gaia: CatalogQueryResult<GaiaMatch>): BacktestVariantEval {
+  const cm = { ...v.candidate.crossMatch, gaia }
+  const sk = evaluateSkepticRules({
+    id: seed.oid, iauId: seed.iauId, archive: 'ZTF / ALeRCE', detections: v.candidate.detections,
+    apparentMagnitude: v.candidate.apparentMagnitude, apparentMagnitudeBand: v.candidate.apparentMagnitudeBand,
+    isFirstAlertVariant: v.variant === 'first_alert', alertMjd: v.t0Mjd, scoutMetrics: null, ztfMetrics: v.candidate.ztfMetrics, crossMatch: cm, evidence: v.candidate.evidence,
   })
-  const rbRule = nextSkeptic.rules.find((r) => r.id === 'real_bogus_score')
-  const catRule = nextSkeptic.rules.find((r) => r.id === 'catalog_coincidence')
-  const ssoRule = nextSkeptic.rules.find((r) => r.id === 'solar_system_match')
-  const magRule = nextSkeptic.rules.find((r) => r.id === 'magnitude_plausibility')
-  const triagedAsTransientCandidate =
-    rbRule?.status === 'PASS' &&
-    catRule?.status !== 'FLAG' &&
-    ssoRule?.status !== 'FLAG' &&
-    magRule?.status === 'PASS'
-
-  return {
-    ...v,
-    rbFieldUsed: nextSkeptic.rbFieldUsed,
-    rbThresholdUsed: nextSkeptic.rbThresholdUsed,
-    triagedAsTransientCandidate,
-    candidate: {
-      ...v.candidate,
-      crossMatch: nextCrossMatch,
-      skeptic: nextSkeptic,
-    },
-  }
+  const ok = sk.rules.find((r) => r.id === 'real_bogus_score')?.status === 'PASS' && sk.rules.find((r) => r.id === 'catalog_coincidence')?.status !== 'FLAG' && sk.rules.find((r) => r.id === 'solar_system_match')?.status !== 'FLAG' && sk.rules.find((r) => r.id === 'magnitude_plausibility')?.status === 'PASS'
+  return { ...v, rbFieldUsed: sk.rbFieldUsed, rbThresholdUsed: sk.rbThresholdUsed, drbSelectionReason: sk.drbSelectionReason, triagedAsTransientCandidate: ok, candidate: { ...v.candidate, crossMatch: cm, skeptic: sk } }
 }
 
-const CLASS_TITLES: Record<BacktestClass, string> = {
-  SN: 'SN (BTS/TNS Spectroscopic)',
-  AGN: 'AGN (ALeRCE Label)',
-  CV_STAR: 'CV/Nova (ALeRCE Label)',
-  BOGUS_ARTIFACT: 'Bogus Artifact (ALeRCE Label)',
-  ASTEROID: 'Asteroid (ALeRCE Label)',
-}
+const TITLES: Record<Exclude<BacktestClass, 'BOGUS_ARTIFACT'>, string> = { SN: 'SN (BTS/TNS Spectroscopic)', AGN: 'AGN (ALeRCE Label)', CV_STAR: 'CV/Nova (ALeRCE Label)', ASTEROID: 'Asteroid (ALeRCE Label)' }
+const btn = (bg: string, color: string, border = '1px solid #334155') => ({ display: 'inline-flex', alignItems: 'center', gap: 5, padding: '7px 11px', borderRadius: 9, fontSize: 11, fontWeight: 700, background: bg, color, border })
 
-export function ArchivalBacktestPanel({
-  observer: _observer,
-  onUsageLogged: _onUsageLogged,
-}: {
-  observer: ObserverLocation
-  onUsageLogged: (resp: ExplainResponse) => void
-}) {
-  const [dataset, setDataset] = useState<BenchmarkSeedItem[]>(FIXED_BENCHMARK_ITEMS)
-  const [datasetLabel, setDatasetLabel] = useState<string>(BENCHMARK_VERSION)
-  const [snapshotSource, setSnapshotSource] = useState<'none' | 'repo_precomputed' | 'browser_cache' | 'live_run'>('none')
-  const [snapshotTimeUtc, setSnapshotTimeUtc] = useState<string | null>(null)
-  const [seeding, setSeeding] = useState(false)
-  const [running, setRunning] = useState(false)
-  const [abortFlag, setAbortFlag] = useState(false)
-  const [progress, setProgress] = useState<{ done: number; total: number; failed: number; stage: string }>({
-    done: 0,
-    total: 0,
-    failed: 0,
-    stage: '',
-  })
+export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { observer: ObserverLocation; onUsageLogged: (r: ExplainResponse) => void }) {
+  const [cohortMode, setCohortMode] = useState<'dev' | 'holdout'>('dev')
+  const [seedList, setSeedList] = useState<BenchmarkSeedItem[]>([])
+  const [datasetVersion, setDatasetVersion] = useState('dev-v1.2.0-25')
+  const [rulesVersion, setRulesVersion] = useState('rules-v2.0.0-frozen')
+  const [snapshotStatus, setSnapshotStatus] = useState('Loading...')
+  const [seeding, setSeeding] = useState(false); const [running, setRunning] = useState(false); const [abortFlag, setAbortFlag] = useState(false)
+  const [progress, setProgress] = useState({ done: 0, total: 0, failed: 0, stage: '' })
   const [skippedLog, setSkippedLog] = useState<Array<{ oid: string; reason: string }>>([])
   const [evaluated, setEvaluated] = useState<BacktestEvaluatedObject[]>([])
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({})
   const [error, setError] = useState<string | null>(null)
   const [variantTab, setVariantTab] = useState<'first_alert' | 'first_3_days'>('first_alert')
+  const [visionRunning, setVisionRunning] = useState(false); const [visionResults, setVisionResults] = useState<Record<string, VisionTriageResponse>>({})
+  const [visionStats, setVisionStats] = useState<{ available: number; unavailable: number } | null>(null); const [visionNotice, setVisionNotice] = useState<string | null>(null)
 
-  const [visionRunning, setVisionRunning] = useState(false)
-  const [visionResults, setVisionResults] = useState<Record<string, VisionTriageResponse>>({})
-  const [visionNotice, setVisionNotice] = useState<string | null>(null)
-
-  // Instant load from repo precomputed snapshot or local browser frozen snapshot
-  useEffect(() => {
-    if (PRECOMPUTED_SNAPSHOT && PRECOMPUTED_SNAPSHOT.evaluatedObjects.length > 0) {
-      setDataset(PRECOMPUTED_SNAPSHOT.seedList)
-      setDatasetLabel(PRECOMPUTED_SNAPSHOT.version)
-      setEvaluated(PRECOMPUTED_SNAPSHOT.evaluatedObjects)
-      setVisionResults(PRECOMPUTED_SNAPSHOT.visionResults ?? {})
-      setSnapshotTimeUtc(PRECOMPUTED_SNAPSHOT.generatedAtUtc)
-      setSnapshotSource('repo_precomputed')
-      return
-    }
+  const loadStaticCohort = async (mode: 'dev' | 'holdout') => {
+    setCohortMode(mode); setError(null); setSkippedLog([])
+    const url = mode === 'dev' ? '/data/benchmark-dev.json' : '/data/benchmark-holdout.json'
     try {
-      const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY)
-      if (!raw) return
-      const parsed = JSON.parse(raw) as PrecomputedBenchmarkSnapshot
-      if (parsed?.evaluatedObjects?.length > 0) {
-        setDataset(parsed.seedList)
-        setDatasetLabel(parsed.version)
-        setEvaluated(parsed.evaluatedObjects)
-        setVisionResults(parsed.visionResults ?? {})
-        setSnapshotTimeUtc(parsed.generatedAtUtc)
-        setSnapshotSource('browser_cache')
-      }
-    } catch {
-      // Ignore invalid localStorage
-    }
-  }, [])
-
-  const saveFrozenBrowserSnapshot = (
-    nextEvaluated: BacktestEvaluatedObject[],
-    nextVision: Record<string, VisionTriageResponse>,
-  ) => {
-    const snap: PrecomputedBenchmarkSnapshot = {
-      version: datasetLabel,
-      generatedAtUtc: new Date().toISOString(),
-      seedList: dataset,
-      evaluatedObjects: nextEvaluated,
-      visionResults: nextVision,
-    }
-    try {
-      window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(snap))
-      setSnapshotTimeUtc(snap.generatedAtUtc)
-    } catch {
-      // Ignore quota exceeded
-    }
+      const res = await fetch(url); if (!res.ok) throw new Error(`HTTP ${res.status} on ${url}`)
+      const j = (await res.json()) as StaticSnapshotJson
+      setSeedList(j.seedList ?? []); setDatasetVersion(j.version); setRulesVersion(j.rulesVersion || 'rules-v2.0.0-frozen')
+      setEvaluated(j.evaluatedObjects ?? []); setVisionResults(j.visionResults ?? {})
+      setSnapshotStatus(j.evaluatedObjects?.length > 0 ? `Static JSON loaded (${j.evaluatedObjects.length} objects @ ${j.generatedAtUtc?.slice(0, 16) ?? 'n/a'})` : `Static manifest loaded (${j.seedList?.length ?? 0} seed IDs)`)
+    } catch (e) { setError(e instanceof Error ? e.message : 'Load failed') }
   }
 
-  const expandTo100PerClass = async () => {
-    setSeeding(true)
-    setError(null)
+  useEffect(() => { void loadStaticCohort('dev') }, [])
+
+  const buildHoldoutCohort = async () => {
+    setSeeding(true); setError(null)
     try {
-      const res = await fetch('/api/backtest?action=seed&per_class=100')
+      const res = await fetch('/api/backtest?action=seed&cohort=holdout&per_class=50')
       if (!res.ok) throw new Error(`Seed HTTP ${res.status}`)
-      const json = (await res.json()) as { ok: boolean; items?: BenchmarkSeedItem[] }
-      if (json.ok && json.items && json.items.length > 0) {
-        setDataset(json.items)
-        setDatasetLabel(`expanded-frozen-${json.items.length}-objects`)
-        setEvaluated([])
-        setSkippedLog([])
-        setVisionResults({})
-        setSnapshotSource('none')
-      } else {
-        setError('Could not expand dataset from ALeRCE/BTS.')
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed loading 100/class cohort')
-    } finally {
-      setSeeding(false)
-    }
+      const j = (await res.json()) as { ok: boolean; rulesVersion?: string; items?: BenchmarkSeedItem[] }
+      if (j.ok && j.items && j.items.length > 0) {
+        setCohortMode('holdout'); setSeedList(j.items); setDatasetVersion(`holdout-v2.0.0-${j.items.length}`); setRulesVersion(j.rulesVersion || 'rules-v2.0.0-frozen')
+        setEvaluated([]); setSkippedLog([]); setVisionResults({}); setSnapshotStatus(`New holdout built (${j.items.length} objects, 0 dev overlap)`)
+      } else setError('Could not build holdout cohort.')
+    } catch (e) { setError(e instanceof Error ? e.message : 'Seed failed') } finally { setSeeding(false) }
   }
 
-  const runFixedBacktest = async () => {
-    setRunning(true)
-    setAbortFlag(false)
-    setError(null)
-    setEvaluated([])
-    setSkippedLog([])
-    setVisionResults({})
-    setSnapshotSource('live_run')
-    setProgress({ done: 0, total: dataset.length, failed: 0, stage: 'Starting live run...' })
+  const runLiveBacktest = async () => {
+    if (seedList.length === 0) { setError('Seed list empty. Click "Build Holdout (50/Class)" first.'); return }
+    setRunning(true); setAbortFlag(false); setError(null); setEvaluated([]); setSkippedLog([]); setVisionResults({}); setVisionStats(null)
+    setSnapshotStatus(`Running live (${cohortMode.toUpperCase()})...`)
+    let done = 0; let failed = 0; const collected: BacktestEvaluatedObject[] = []
+    setProgress({ done: 0, total: seedList.length, failed: 0, stage: 'Starting...' })
 
-    let doneCount = 0
-    let failedCount = 0
-    const collected: BacktestEvaluatedObject[] = []
-
-    for (let i = 0; i < dataset.length; i += 1) {
+    for (const item of seedList) {
       if (abortFlag) break
-      const item = dataset[i]
-      let evalObj: BacktestEvaluatedObject | null = null
-      let lastFailReason = 'Timeout / HTTP 504'
-
-      setProgress({ done: doneCount, total: dataset.length, failed: failedCount, stage: `${item.oid}: ALeRCE + SIMBAD + SkyBoT` })
-
-      for (let attempt = 0; attempt < 2 && !evalObj; attempt++) {
+      let evalObj: BacktestEvaluatedObject | null = null; let reason = 'Timeout / HTTP 504'
+      setProgress({ done, total: seedList.length, failed, stage: `${item.oid}: ALeRCE+SIMBAD+SkyBoT` })
+      for (let a = 0; a < 2 && !evalObj; a++) {
         try {
-          const res = await fetch('/api/backtest', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ items: [item] }),
-          })
+          const res = await fetch('/api/backtest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items: [item] }) })
           if (res.ok) {
-            const json = (await res.json()) as {
-              ok: boolean
-              evaluated?: BacktestEvaluatedObject[]
-              skipped?: Array<{ oid: string; reason: string }>
-            }
-            if (json.ok && Array.isArray(json.evaluated) && json.evaluated.length > 0) {
-              evalObj = json.evaluated[0]
-            } else if (Array.isArray(json.skipped) && json.skipped.length > 0) {
-              lastFailReason = json.skipped[0].reason
-              if (!lastFailReason.includes('timeout')) break
-            }
-          } else {
-            lastFailReason = `HTTP ${res.status}`
-          }
-        } catch (err) {
-          lastFailReason = err instanceof Error ? err.message : 'Network error'
-        }
-        if (!evalObj && attempt === 0) {
-          await new Promise((r) => window.setTimeout(r, 350))
-        }
+            const j = (await res.json()) as { ok: boolean; evaluated?: BacktestEvaluatedObject[]; skipped?: Array<{ oid: string; reason: string }> }
+            if (j.ok && j.evaluated?.length) evalObj = j.evaluated[0]
+            else if (j.skipped?.length) { reason = j.skipped[0].reason; if (!reason.includes('timeout')) break }
+          } else reason = `HTTP ${res.status}`
+        } catch (e) { reason = e instanceof Error ? e.message : 'Network err' }
+        if (!evalObj && a === 0) await new Promise((r) => window.setTimeout(r, 350))
       }
-
       if (evalObj) {
-        // Dedicated per-object Gaia DR3 check (15-18s timeout + SIMBAD Gaia ID reuse + browser fallback)
         if (evalObj.firstAlert.candidate.crossMatch.gaia.status === 'not_run') {
-          setProgress({ done: doneCount, total: dataset.length, failed: failedCount, stage: `${item.oid}: Gaia DR3 (dedicated)` })
-          const gaiaRes = await resolveDedicatedGaia(
-            evalObj.firstAlert.candidate.ra,
-            evalObj.firstAlert.candidate.dec,
-            evalObj.firstAlert.candidate.crossMatch.simbad.matches,
-            evalObj.firstAlert.candidate.crossMatch.gaia,
-          )
-          evalObj = {
-            ...evalObj,
-            firstAlert: reapplyGaiaToVariant(evalObj.firstAlert, evalObj.seed, gaiaRes),
-            first3Days: reapplyGaiaToVariant(evalObj.first3Days, evalObj.seed, gaiaRes),
-          }
+          setProgress({ done, total: seedList.length, failed, stage: `${item.oid}: Gaia DR3` })
+          const g = await resolveDedicatedGaia(evalObj.firstAlert.candidate.ra, evalObj.firstAlert.candidate.dec, evalObj.firstAlert.candidate.crossMatch.simbad.matches, evalObj.firstAlert.candidate.crossMatch.gaia)
+          evalObj = { ...evalObj, firstAlert: reapplyGaiaToVariant(evalObj.firstAlert, evalObj.seed, g), first3Days: reapplyGaiaToVariant(evalObj.first3Days, evalObj.seed, g) }
         }
-        collected.push(evalObj)
-        setEvaluated([...collected])
-      } else {
-        failedCount += 1
-        setSkippedLog((prev) => [...prev, { oid: item.oid, reason: lastFailReason }])
-      }
-
-      doneCount += 1
-      setProgress({ done: doneCount, total: dataset.length, failed: failedCount, stage: '' })
-      await new Promise((r) => window.setTimeout(r, 180))
+        collected.push(evalObj); setEvaluated([...collected])
+      } else { failed += 1; setSkippedLog((p) => [...p, { oid: item.oid, reason }]) }
+      done += 1; setProgress({ done, total: seedList.length, failed, stage: '' })
+      await new Promise((r) => window.setTimeout(r, 120))
     }
-
-    if (collected.length > 0) {
-      saveFrozenBrowserSnapshot(collected, {})
-    }
-    setRunning(false)
+    setSnapshotStatus(`Live run complete (${collected.length}/${seedList.length})`); setRunning(false)
   }
 
   const runVisionExperiment = async () => {
     if (evaluated.length === 0) return
-    setVisionRunning(true)
-    setVisionNotice(null)
-
+    setVisionRunning(true); setVisionNotice('Checking cutout availability on avro.alerce.online...')
     const withCandid = evaluated.filter((e) => Boolean(e.firstAlertCandid))
-    if (withCandid.length === 0) {
-      setVisionNotice('No objects with first-alert candid available for stamp retrieval.')
-      setVisionRunning(false)
-      return
-    }
+    const avail: BacktestEvaluatedObject[] = []; let unavail = 0; const nextVis: Record<string, VisionTriageResponse> = {}
 
-    const updatedVision: Record<string, VisionTriageResponse> = { ...visionResults }
     for (const item of withCandid) {
-      let done = false
-      for (let attempt = 0; attempt < 2 && !done; attempt++) {
-        try {
-          const res = await fetch('/api/vision-triage', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ oid: item.seed.oid, candid: item.firstAlertCandid }),
-          })
-          const json = (await res.json()) as VisionTriageResponse
-          updatedVision[item.seed.oid] = json
-          setVisionResults({ ...updatedVision })
-          if (res.status === 429 || json.status === 'rate_limited') {
-            if (attempt === 0) {
-              setVisionNotice('Rate limit hit; backing off 10s before retrying...')
-              await new Promise((r) => window.setTimeout(r, 10000))
-              continue
-            } else {
-              setVisionNotice(json.reason)
-              saveFrozenBrowserSnapshot(evaluated, updatedVision)
-              setVisionRunning(false)
-              return
-            }
-          }
-          done = true
-        } catch {
-          done = true
-        }
-      }
+      try {
+        const res = await fetch('/api/vision-triage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ oid: item.seed.oid, candid: item.firstAlertCandid, checkOnly: true }) })
+        const j = (await res.json()) as VisionTriageResponse
+        if (j.status === 'stamp_available') avail.push(item)
+        else { unavail += 1; nextVis[item.seed.oid] = j }
+      } catch { unavail += 1 }
+    }
+    setVisionStats({ available: avail.length, unavailable: unavail }); setVisionResults({ ...nextVis })
+    if (avail.length === 0) { setVisionNotice(`0/${withCandid.length} had PNG cutouts.`); setVisionRunning(false); return }
+    setVisionNotice(`Running pinned Vision model on ${avail.length} available cutouts (${unavail} unavailable)...`)
+
+    for (const item of avail) {
+      try {
+        const res = await fetch('/api/vision-triage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ oid: item.seed.oid, candid: item.firstAlertCandid }) })
+        const j = (await res.json()) as VisionTriageResponse
+        nextVis[item.seed.oid] = j; setVisionResults({ ...nextVis })
+        if (res.status === 429 || j.status === 'rate_limited') { setVisionNotice(`Stopped at rate limit: ${j.reason}`); break }
+      } catch { /* next */ }
       await new Promise((r) => window.setTimeout(r, 2200))
     }
-    saveFrozenBrowserSnapshot(evaluated, updatedVision)
     setVisionRunning(false)
   }
 
-  const exportBenchmarkJson = () => {
-    const mAlert = computeVariantMetrics(evaluated, (o) => o.firstAlert)
-    const m3Days = computeVariantMetrics(evaluated, (o) => o.first3Days)
-    const payload = {
-      datasetVersion: datasetLabel,
-      exportedAtUtc: new Date().toISOString(),
-      knownObjectRule: 'SIMBAD match rejects persistent astrophysical types (stars, galaxies, AGN/QSO, CV, variables) and ignores SN*/Transient types or object own ID.',
-      seedList: dataset,
-      skippedObjects: skippedLog,
-      metricsFirstAlert_t0: mAlert,
-      metricsFirst3Days_t0Plus72h: m3Days,
-      evaluatedObjects: evaluated,
-      visionExperimentResults: visionResults,
-    }
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `skysieve-benchmark-${datasetLabel}.json`
-    a.click()
-    URL.revokeObjectURL(url)
+  const downloadStaticSnapshotJson = () => {
+    const snap = { version: datasetVersion, rulesVersion, cohortType: cohortMode, generatedAtUtc: new Date().toISOString(), seedList, skippedObjects: skippedLog, metricsFirstAlert_t0: computeAstrophysicalMetrics(evaluated, (o) => o.firstAlert), metricsFirst3Days_t0Plus72h: computeAstrophysicalMetrics(evaluated, (o) => o.first3Days), evaluatedObjects: evaluated, visionResults }
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(snap, null, 2)], { type: 'application/json' }))
+    a.download = cohortMode === 'holdout' ? 'benchmark-holdout.json' : 'benchmark-dev.json'; a.click()
   }
 
-  const downloadPrecomputedTs = () => {
-    const snap: PrecomputedBenchmarkSnapshot = {
-      version: datasetLabel,
-      generatedAtUtc: snapshotTimeUtc || new Date().toISOString(),
-      seedList: dataset,
-      evaluatedObjects: evaluated,
-      visionResults,
-    }
-    const content = `import type { BacktestEvaluatedObject, BenchmarkSeedItem, VisionTriageResponse } from '../../api/_lib/types'\n\nexport interface PrecomputedBenchmarkSnapshot {\n  version: string\n  generatedAtUtc: string\n  seedList: BenchmarkSeedItem[]\n  evaluatedObjects: BacktestEvaluatedObject[]\n  visionResults: Record<string, VisionTriageResponse>\n}\n\nexport const PRECOMPUTED_SNAPSHOT: PrecomputedBenchmarkSnapshot | null = ${JSON.stringify(snap, null, 2)}\n`
-    const blob = new Blob([content], { type: 'text/typescript;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = 'precomputedBenchmark.ts'
-    a.click()
-    URL.revokeObjectURL(url)
-  }
+  const mT0 = computeAstrophysicalMetrics(evaluated, (o) => o.firstAlert)
+  const m72 = computeAstrophysicalMetrics(evaluated, (o) => o.first3Days)
+  const activeM = variantTab === 'first_alert' ? mT0 : m72
+  const bogusRows = evaluated.filter((r) => r.seed.expectedClass === 'BOGUS_ARTIFACT')
+  const bogusDrbHigh = bogusRows.filter((r) => { const v = r.firstAlert.rbFieldUsed === 'DRB' ? r.firstAlert.candidate.ztfMetrics?.medianDrb : r.firstAlert.candidate.ztfMetrics?.medianRb; return v != null && v >= (r.firstAlert.rbThresholdUsed ?? 0.5) }).length
+  const bogusVisDone = bogusRows.filter((r) => visionResults[r.seed.oid]?.status === 'completed')
+  const bogusVisArt = bogusVisDone.filter((r) => visionResults[r.seed.oid]?.prediction === 'artifact').length
 
-  const metricsT0 = computeVariantMetrics(evaluated, (o) => o.firstAlert)
-  const metrics72h = computeVariantMetrics(evaluated, (o) => o.first3Days)
-  const activeMetrics = variantTab === 'first_alert' ? metricsT0 : metrics72h
-
-  // Bogus vs Non-Bogus Vision Confusion Matrix
-  const visionEntries = Object.values(visionResults)
-  const visionCompleted = visionEntries.filter((v) => v.status === 'completed')
-  let vTpBogus = 0
-  let vFpBogus = 0
-  let vFnBogus = 0
-  let vTnReal = 0
-  for (const v of visionCompleted) {
-    const item = evaluated.find((e) => e.seed.oid === v.oid)
-    if (!item) continue
-    const isBogusTruth = item.seed.expectedClass === 'BOGUS_ARTIFACT'
-    const predArtifact = v.prediction === 'artifact'
-    if (isBogusTruth && predArtifact) vTpBogus += 1
-    else if (!isBogusTruth && predArtifact) vFpBogus += 1
-    else if (isBogusTruth && !predArtifact) vFnBogus += 1
-    else vTnReal += 1
+  const visEntries = Object.values(visionResults); const visDone = visEntries.filter((v) => v.status === 'completed'); const visUnavail = visEntries.filter((v) => v.status === 'stamp_unavailable').length
+  let vTp = 0; let vFp = 0; let vFn = 0; let vTn = 0
+  for (const v of visDone) {
+    const it = evaluated.find((e) => e.seed.oid === v.oid); if (!it) continue
+    const isBog = it.seed.expectedClass === 'BOGUS_ARTIFACT'; const predArt = v.prediction === 'artifact'
+    if (isBog && predArt) vTp += 1; else if (!isBog && predArt) vFp += 1; else if (isBog && !predArt) vFn += 1; else vTn += 1
   }
-  const visionTokens = visionCompleted.reduce((s, v) => s + v.usage.totalTokens, 0)
-  const visionPaidCost = visionCompleted.reduce((s, v) => s + v.usage.estimatedPaidCostUsd, 0)
-  const visionAccPct = visionCompleted.length > 0 ? Number((((vTpBogus + vTnReal) / visionCompleted.length) * 100).toFixed(1)) : null
+  const vPrompt = visDone.reduce((s, v) => s + v.usage.promptTokens, 0); const vComp = visDone.reduce((s, v) => s + v.usage.completionTokens, 0)
+  const vThink = visDone.reduce((s, v) => s + (v.usage.thinkingTokens ?? 0), 0); const vTot = visDone.reduce((s, v) => s + v.usage.totalTokens, 0)
+  const vCost = visDone.reduce((s, v) => s + v.usage.estimatedPaidCostUsd, 0); const vModel = visDone[0]?.model ?? visEntries[0]?.model ?? 'gemini-3-flash-preview'
+  const vAcc = visDone.length > 0 ? Number((((vTp + vTn) / visDone.length) * 100).toFixed(1)) : null
 
   return (
-    <section
-      style={{
-        borderRadius: 18,
-        border: '1px solid rgba(192, 132, 252, 0.3)',
-        background: 'rgba(15, 23, 42, 0.72)',
-        padding: 18,
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 12,
-      }}
-    >
+    <section style={{ borderRadius: 18, border: '1px solid rgba(192,132,252,0.3)', background: 'rgba(15,23,42,0.72)', padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}>
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
         <div>
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 7, fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#d8b4fe' }}>
-            <FlaskConical size={15} />
-            <span>Fixed Archival Benchmark · Truncated at t0 &amp; t0+72h</span>
-            <span style={{ fontSize: 10, padding: '2px 7px', borderRadius: 999, background: '#1e293b', color: '#7dd3fc', fontFamily: 'monospace' }}>
-              {datasetLabel} (n={dataset.length})
-            </span>
-            {snapshotSource !== 'none' && (
-              <span style={{ fontSize: 10, padding: '2px 7px', borderRadius: 999, background: 'rgba(16,185,129,0.16)', color: '#34d399', fontFamily: 'monospace' }}>
-                {snapshotSource === 'repo_precomputed' ? 'PRECOMPUTED REPO' : snapshotSource === 'browser_cache' ? 'CACHED SNAPSHOT' : 'LIVE RUN'}
-              </span>
-            )}
+            <FlaskConical size={15} /><span>Archival Benchmark · Frozen Rules &amp; Holdout Split</span>
+            <span style={{ fontSize: 10, padding: '2px 7px', borderRadius: 999, background: '#1e293b', color: '#7dd3fc', fontFamily: 'monospace' }}>{datasetVersion} · {rulesVersion}</span>
           </div>
           <p style={{ margin: '4px 0 0', fontSize: 11, color: '#94a3b8', lineHeight: 1.5 }}>
-            SNe labels: <strong>TNS / ZTF BTS Spectroscopic</strong> · AGN, CV, Bogus &amp; Asteroid: <strong>ALeRCE classifier labels (not ground truth)</strong>.
-            Known-object rule: SIMBAD match rejects <strong>only persistent types</strong> (stars, galaxies, AGN/QSO, CV, variables) and ignores <code style={{ color: '#7dd3fc' }}>SN*</code>/transient types or target ID. Real/Bogus uses separate thresholds: <strong>DRB &ge; 0.50</strong> vs legacy <strong>RB &ge; 0.30</strong>.
+            <strong>{snapshotStatus}.</strong> Frozen rules: <code style={{ color: '#7dd3fc' }}>{rulesVersion}</code> — Variant A (<code style={{ color: '#7dd3fc' }}>t0</code>) marks detection_count N/A; RB/DRB chosen by availability/epoch (<code style={{ color: '#7dd3fc' }}>MJD &lt; 58610</code> sentinel 0 → RB &ge; 0.30, else DRB &ge; 0.50); SIMBAD rejects persistent types only; <strong>Bogus excluded from Precision/Recall</strong>.
           </p>
         </div>
-
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-          <button
-            type="button"
-            disabled={seeding || running}
-            onClick={() => void expandTo100PerClass()}
-            style={{
-              padding: '7px 11px',
-              borderRadius: 9,
-              fontSize: 11,
-              fontWeight: 700,
-              background: '#1e293b',
-              color: '#cbd5e1',
-              border: '1px solid #334155',
-            }}
-          >
-            {seeding ? 'Loading 100/class...' : 'Load 100/Class Frozen Cohort'}
-          </button>
-
+          <button type="button" disabled={running || seeding} onClick={() => void loadStaticCohort('dev')} style={btn(cohortMode === 'dev' ? '#38bdf8' : '#1e293b', cohortMode === 'dev' ? '#020617' : '#cbd5e1')}>Development Set (25)</button>
+          <button type="button" disabled={running || seeding} onClick={() => void loadStaticCohort('holdout')} style={btn(cohortMode === 'holdout' ? '#38bdf8' : '#1e293b', cohortMode === 'holdout' ? '#020617' : '#cbd5e1')}>Load Static Holdout (/public)</button>
+          <button type="button" disabled={seeding || running} onClick={() => void buildHoldoutCohort()} style={btn('rgba(251,191,36,0.16)', '#fde68a', '1px solid rgba(251,191,36,0.35)')}>{seeding ? 'Building...' : 'Build NEW Holdout (50/Class, 0 Dev Overlap)'}</button>
           {!running ? (
-            <button
-              type="button"
-              onClick={() => void runFixedBacktest()}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 6,
-                padding: '8px 13px',
-                borderRadius: 9,
-                fontSize: 11,
-                fontWeight: 800,
-                background: 'rgba(192, 132, 252, 0.2)',
-                color: '#e9d5ff',
-                border: '1px solid rgba(192, 132, 252, 0.45)',
-              }}
-            >
-              {evaluated.length > 0 ? <RefreshCw size={13} /> : <Play size={13} />}
-              <span>{evaluated.length > 0 ? `Re-run Live (${dataset.length})` : `Run Benchmark (${dataset.length} Objects)`}</span>
-            </button>
+            <button type="button" onClick={() => void runLiveBacktest()} style={btn('rgba(192,132,252,0.2)', '#e9d5ff', '1px solid rgba(192,132,252,0.45)')}>{evaluated.length > 0 ? <RefreshCw size={13} /> : <Play size={13} />}<span>{evaluated.length > 0 ? `Re-run Live (${seedList.length})` : `Run Live (${seedList.length})`}</span></button>
           ) : (
-            <button
-              type="button"
-              onClick={() => setAbortFlag(true)}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 5,
-                padding: '8px 12px',
-                borderRadius: 9,
-                fontSize: 11,
-                fontWeight: 800,
-                background: 'rgba(244, 63, 94, 0.2)',
-                color: '#fecdd3',
-                border: '1px solid rgba(244, 63, 94, 0.45)',
-              }}
-            >
-              <Square size={12} />
-              <span>Stop ({progress.done}/{progress.total})</span>
-            </button>
+            <button type="button" onClick={() => setAbortFlag(true)} style={btn('rgba(244,63,94,0.2)', '#fecdd3', '1px solid rgba(244,63,94,0.45)')}><Square size={12} /><span>Stop ({progress.done}/{progress.total})</span></button>
           )}
-
           {evaluated.length > 0 && (
             <>
-              <button
-                type="button"
-                disabled={visionRunning}
-                onClick={() => void runVisionExperiment()}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  padding: '8px 11px',
-                  borderRadius: 9,
-                  fontSize: 11,
-                  fontWeight: 800,
-                  background: 'rgba(52, 211, 153, 0.18)',
-                  color: '#6ee7b7',
-                  border: '1px solid rgba(52, 211, 153, 0.4)',
-                }}
-              >
-                {visionRunning ? <Loader2 size={13} /> : <Eye size={13} />}
-                <span>{visionRunning ? 'Running Vision Stamps...' : 'Vision Stamp Experiment'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={exportBenchmarkJson}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  padding: '8px 11px',
-                  borderRadius: 9,
-                  fontSize: 11,
-                  fontWeight: 700,
-                  background: '#1e293b',
-                  color: '#e2e8f0',
-                  border: '1px solid #334155',
-                }}
-              >
-                <Download size={13} />
-                <span>Export JSON</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={downloadPrecomputedTs}
-                title="Save as src/data/precomputedBenchmark.ts to commit into repo"
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  padding: '8px 10px',
-                  borderRadius: 9,
-                  fontSize: 11,
-                  fontWeight: 700,
-                  background: '#1e293b',
-                  color: '#7dd3fc',
-                  border: '1px solid #334155',
-                }}
-              >
-                <Download size={13} />
-                <span>Snapshot .TS</span>
-              </button>
+              <button type="button" disabled={visionRunning} onClick={() => void runVisionExperiment()} style={btn('rgba(52,211,153,0.18)', '#6ee7b7', '1px solid rgba(52,211,153,0.4)')}>{visionRunning ? <Loader2 size={13} /> : <Eye size={13} />}<span>{visionRunning ? 'Running Vision...' : 'Vision Stamp Experiment'}</span></button>
+              <button type="button" onClick={downloadStaticSnapshotJson} style={btn('#1e293b', '#7dd3fc')}><Download size={13} /><span>Save /public JSON</span></button>
             </>
           )}
         </div>
@@ -746,255 +270,102 @@ export function ArchivalBacktestPanel({
 
       {(running || progress.failed > 0) && (
         <div style={{ fontSize: 11, fontFamily: 'monospace', color: progress.failed > 0 ? '#fbbf24' : '#7dd3fc' }}>
-          <div>
-            {running ? `Running ${progress.done}/${progress.total} · ${progress.stage}` : `Completed ${evaluated.length}/${progress.total}`}
-            {progress.failed > 0 ? ` · ${progress.failed} skipped` : ''}
-          </div>
-          {skippedLog.length > 0 && (
-            <div style={{ fontSize: 10, color: '#fda4af', marginTop: 3 }}>
-              Skipped: {skippedLog.map((s) => `${s.oid} (${s.reason})`).join(' · ')}
-            </div>
-          )}
+          <div>{running ? `Running ${progress.done}/${progress.total} · ${progress.stage}` : `Evaluated ${evaluated.length}/${progress.total}`}{progress.failed > 0 ? ` · ${progress.failed} skipped` : ''}</div>
+          {skippedLog.length > 0 && <div style={{ fontSize: 10, color: '#fda4af', marginTop: 3 }}>Skipped: {skippedLog.slice(0, 8).map((s) => `${s.oid} (${s.reason})`).join(' · ')}{skippedLog.length > 8 ? ` (+${skippedLog.length - 8} more)` : ''}</div>}
         </div>
       )}
-
-      {error && (
-        <div style={{ borderRadius: 10, padding: '10px 12px', background: 'rgba(244, 63, 94, 0.14)', border: '1px solid rgba(244, 63, 94, 0.4)', color: '#fecdd3', fontSize: 12 }}>
-          <strong>Benchmark error:</strong> {error}
-        </div>
-      )}
+      {error && <div style={{ borderRadius: 10, padding: '10px 12px', background: 'rgba(244,63,94,0.14)', border: '1px solid rgba(244,63,94,0.4)', color: '#fecdd3', fontSize: 12 }}><strong>Notice:</strong> {error}</div>}
 
       {evaluated.length > 0 && (
         <>
-          {/* Side-by-Side Variant A vs Variant B + Wilson 95% CIs + Accept-All Baseline */}
-          <div style={{ borderRadius: 12, background: '#040711', border: '1px solid #1e293b', padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ fontSize: 10, fontWeight: 800, color: '#7dd3fc', fontFamily: 'monospace' }}>
-              VARIANT A (t0) VS VARIANT B (t0 + 72h) · PREVALENCE = {metricsT0.prevalencePct ?? 'n/a'}% · ACCEPT-ALL BASELINE PRECISION = {metricsT0.acceptAllPrecisionPct ?? 'n/a'}% (RECALL 100%)
+          <div style={{ borderRadius: 12, background: '#040711', border: '1px solid #1e293b', padding: 12, overflowX: 'auto' }}>
+            <div style={{ fontSize: 10, fontWeight: 800, color: '#7dd3fc', fontFamily: 'monospace', marginBottom: 6 }}>
+              [{cohortMode.toUpperCase()} COHORT · BOGUS EXCLUDED] SN PREVALENCE = {mT0.prevalencePct ?? 'n/a'}% · ACCEPT-ALL BASELINE = {mT0.acceptAllPrecisionPct ?? 'n/a'}%
             </div>
-            <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11, fontFamily: 'monospace' }}>
-                <thead>
-                  <tr style={{ borderBottom: '1px solid #1e293b', color: '#94a3b8', fontSize: 10 }}>
-                    <th style={{ padding: '4px 8px', textAlign: 'left' }}>Variant</th>
-                    <th style={{ padding: '4px 8px', textAlign: 'left' }}>Precision (95% Wilson CI)</th>
-                    <th style={{ padding: '4px 8px', textAlign: 'left' }}>Recall (95% Wilson CI)</th>
-                    <th style={{ padding: '4px 8px', textAlign: 'left' }}>Confusion Matrix (SN=Pos)</th>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11, fontFamily: 'monospace' }}>
+              <thead><tr style={{ borderBottom: '1px solid #1e293b', color: '#94a3b8', fontSize: 10 }}><th style={{ padding: '4px 8px', textAlign: 'left' }}>Variant</th><th style={{ padding: '4px 8px', textAlign: 'left' }}>Precision (95% Wilson CI)</th><th style={{ padding: '4px 8px', textAlign: 'left' }}>Recall (95% Wilson CI)</th><th style={{ padding: '4px 8px', textAlign: 'left' }}>Confusion Matrix (SN=Pos)</th></tr></thead>
+              <tbody>
+                {[{ name: 'Variant A: First Alert (t0, detection_count N/A)', m: mT0 }, { name: 'Variant B: First 3 Days (t0 + 72h)', m: m72 }].map(({ name, m }) => (
+                  <tr key={name} style={{ borderBottom: '1px solid rgba(30,41,59,0.5)', color: '#e2e8f0' }}>
+                    <td style={{ padding: '5px 8px', fontWeight: 700 }}>{name}</td>
+                    <td style={{ padding: '5px 8px', color: '#34d399' }}>{m.precisionPct ?? 'n/a'}% {m.precisionCI95 ? `[${m.precisionCI95[0]}%–${m.precisionCI95[1]}%]` : ''}</td>
+                    <td style={{ padding: '5px 8px', color: '#38bdf8' }}>{m.recallPct ?? 'n/a'}% {m.recallCI95 ? `[${m.recallCI95[0]}%–${m.recallCI95[1]}%]` : ''}</td>
+                    <td style={{ padding: '5px 8px' }}>TP={m.tp} · FP={m.fp} · FN={m.fn} · TN={m.tn} (n={m.n})</td>
                   </tr>
-                </thead>
-                <tbody>
-                  {[
-                    { name: 'Variant A: First Alert (t0, 1 det)', m: metricsT0 },
-                    { name: 'Variant B: First 3 Days (t0 + 72h)', m: metrics72h },
-                  ].map(({ name, m }) => (
-                    <tr key={name} style={{ borderBottom: '1px solid rgba(30,41,59,0.5)', color: '#e2e8f0' }}>
-                      <td style={{ padding: '5px 8px', fontWeight: 700 }}>{name}</td>
-                      <td style={{ padding: '5px 8px', color: '#34d399' }}>
-                        {m.precisionPct ?? 'n/a'}% {m.precisionCI95 ? `[${m.precisionCI95[0]}%–${m.precisionCI95[1]}%]` : ''}
-                      </td>
-                      <td style={{ padding: '5px 8px', color: '#38bdf8' }}>
-                        {m.recallPct ?? 'n/a'}% {m.recallCI95 ? `[${m.recallCI95[0]}%–${m.recallCI95[1]}%]` : ''}
-                      </td>
-                      <td style={{ padding: '5px 8px' }}>
-                        TP={m.tp} · FP={m.fp} · FN={m.fn} · TN={m.tn} (n={m.n})
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                ))}
+              </tbody>
+            </table>
           </div>
 
           <div style={{ display: 'flex', gap: 6 }}>
-            <button
-              type="button"
-              onClick={() => setVariantTab('first_alert')}
-              style={{
-                padding: '6px 11px',
-                borderRadius: 8,
-                fontSize: 11,
-                fontWeight: 800,
-                background: variantTab === 'first_alert' ? '#38bdf8' : '#1e293b',
-                color: variantTab === 'first_alert' ? '#020617' : '#cbd5e1',
-              }}
-            >
-              Inspect Variant A (t0)
-            </button>
-            <button
-              type="button"
-              onClick={() => setVariantTab('first_3_days')}
-              style={{
-                padding: '6px 11px',
-                borderRadius: 8,
-                fontSize: 11,
-                fontWeight: 800,
-                background: variantTab === 'first_3_days' ? '#38bdf8' : '#1e293b',
-                color: variantTab === 'first_3_days' ? '#020617' : '#cbd5e1',
-              }}
-            >
-              Inspect Variant B (t0 + 72h)
-            </button>
+            <button type="button" onClick={() => setVariantTab('first_alert')} style={btn(variantTab === 'first_alert' ? '#38bdf8' : '#1e293b', variantTab === 'first_alert' ? '#020617' : '#cbd5e1', 'none')}>Inspect Variant A (t0)</button>
+            <button type="button" onClick={() => setVariantTab('first_3_days')} style={btn(variantTab === 'first_3_days' ? '#38bdf8' : '#1e293b', variantTab === 'first_3_days' ? '#020617' : '#cbd5e1', 'none')}>Inspect Variant B (t0 + 72h)</button>
           </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 }}>
-            {(['SN', 'AGN', 'CV_STAR', 'BOGUS_ARTIFACT', 'ASTEROID'] as const).map((cls) => {
-              const b = activeMetrics.byClass[cls]
-              if (b.n === 0) return null
-              const isSn = cls === 'SN'
-              const ci = wilsonCI95(isSn ? b.triagedPositive : b.rejected, b.n)
+            {(['SN', 'AGN', 'CV_STAR', 'ASTEROID'] as const).map((cls) => {
+              const b = activeM.byClass[cls]; if (b.n === 0) return null
+              const isSn = cls === 'SN'; const ci = wilsonCI95(isSn ? b.triagedPositive : b.rejected, b.n)
               return (
                 <div key={cls} style={{ borderRadius: 12, background: '#040711', border: '1px solid #1e293b', padding: 10, fontSize: 11 }}>
-                  <div style={{ fontSize: 10, fontWeight: 700, color: '#94a3b8' }}>{CLASS_TITLES[cls]} (n={b.n})</div>
-                  <div style={{ marginTop: 4, fontSize: 15, fontWeight: 800, color: isSn ? '#34d399' : '#fbbf24' }}>
-                    {isSn ? `${b.triagedPositive}/${b.n} Survived` : `${b.rejected}/${b.n} Rejected`}
-                    {ci && <span style={{ fontSize: 10, fontWeight: 500, color: '#94a3b8', marginLeft: 5 }}>[{ci[0]}–{ci[1]}%]</span>}
-                  </div>
-                  <div style={{ marginTop: 3, fontSize: 10, fontFamily: 'monospace', color: '#94a3b8' }}>
-                    SIMBAD type: {b.simbadTypeMatch} · Gaia ok: {b.gaiaOk}/{b.n} · SkyBoT ok: {b.skybotOk}/{b.n}
-                  </div>
+                  <div style={{ fontSize: 10, fontWeight: 700, color: '#94a3b8' }}>{TITLES[cls]} (n={b.n})</div>
+                  <div style={{ marginTop: 4, fontSize: 15, fontWeight: 800, color: isSn ? '#34d399' : '#fbbf24' }}>{isSn ? `${b.triagedPositive}/${b.n} Survived` : `${b.rejected}/${b.n} Rejected`}{ci && <span style={{ fontSize: 10, fontWeight: 500, color: '#94a3b8', marginLeft: 5 }}>[{ci[0]}–{ci[1]}%]</span>}</div>
+                  <div style={{ marginTop: 3, fontSize: 10, fontFamily: 'monospace', color: '#94a3b8' }}>SIMBAD type: {b.simbadTypeMatch} · Gaia: {b.gaiaOk}/{b.n} · SkyBoT: {b.skybotOk}/{b.n}</div>
                 </div>
               )
             })}
           </div>
 
-          {(visionEntries.length > 0 || visionNotice) && (
-            <div style={{ borderRadius: 12, background: '#040814', border: '1px solid rgba(52, 211, 153, 0.35)', padding: 12, fontSize: 11 }}>
-              <div style={{ fontWeight: 800, color: '#6ee7b7', marginBottom: 4 }}>
-                Multimodal Vision Stamp Experiment — Bogus vs Non-Bogus (Science / Template / Difference Cutouts)
-              </div>
-              {visionNotice && <div style={{ color: '#fbbf24', marginBottom: 4 }}>{visionNotice}</div>}
-              <div style={{ color: '#cbd5e1', lineHeight: 1.5 }}>
-                Evaluated: <strong>{visionCompleted.length}/{visionEntries.length}</strong> (remaining: stamp_unavailable/error) · Accuracy:{' '}
-                <strong>{visionAccPct !== null ? `${visionAccPct}% (${vTpBogus + vTnReal}/${visionCompleted.length})` : 'n/a'}</strong> ·{' '}
-                Confusion Matrix (Bogus = Pos): <strong>TP={vTpBogus}, FP={vFpBogus}, FN={vFnBogus}, TN={vTnReal}</strong>
-              </div>
-              <div style={{ color: '#94a3b8', marginTop: 2, fontSize: 10, fontFamily: 'monospace' }}>
-                Tokens: {visionTokens.toLocaleString()} ({visionCompleted.length > 0 ? Math.round(visionTokens / visionCompleted.length) : 0}/obj) ·
-                Est. Paid Cost: ${visionPaidCost.toFixed(6)} ({visionCompleted.length > 0 ? `$${(visionPaidCost / visionCompleted.length).toFixed(6)}/obj` : 'n/a'}; $0.00 actual on free tier)
+          {bogusRows.length > 0 && (
+            <div style={{ borderRadius: 12, background: 'rgba(245,158,11,0.08)', border: '1px solid rgba(245,158,11,0.35)', padding: 12, fontSize: 11 }}>
+              <div style={{ fontWeight: 800, color: '#fcd34d', marginBottom: 4 }}>Separate: Bogus Cohort Label Disagreement (Excluded from Precision/Recall · n = {bogusRows.length})</div>
+              <div style={{ color: '#cbd5e1', marginBottom: 6 }}>ALeRCE <code style={{ color: '#7dd3fc' }}>stamp_classifier=bogus</code> where DRB/RB passes real threshold: <strong>{bogusDrbHigh}/{bogusRows.length}</strong> · Vision agrees artifact: <strong>{bogusVisArt}/{bogusVisDone.length}</strong></div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, fontFamily: 'monospace', fontSize: 10 }}>
+                {bogusRows.map((r) => {
+                  const v = r.firstAlert; const s = v.rbFieldUsed === 'DRB' ? `DRB=${v.candidate.ztfMetrics?.medianDrb?.toFixed(3)}` : `RB=${v.candidate.ztfMetrics?.medianRb?.toFixed(3)}`; const vis = visionResults[r.seed.oid]
+                  return <span key={r.seed.oid} style={{ background: '#040711', border: '1px solid #1e293b', borderRadius: 6, padding: '3px 7px', color: '#e2e8f0' }}>{r.seed.oid}: bogus · {s} · vis={vis ? (vis.status === 'completed' ? vis.prediction : vis.status) : 'n/a'}</span>
+                })}
               </div>
             </div>
           )}
 
-          <div style={{ overflowX: 'auto', maxHeight: 480 }}>
+          {(visEntries.length > 0 || visionNotice) && (
+            <div style={{ borderRadius: 12, background: '#040814', border: '1px solid rgba(52,211,153,0.35)', padding: 12, fontSize: 11 }}>
+              <div style={{ fontWeight: 800, color: '#6ee7b7', marginBottom: 4 }}>Multimodal Vision Stamp Experiment · Pinned Model: {vModel}</div>
+              {visionNotice && <div style={{ color: '#fbbf24', marginBottom: 4 }}>{visionNotice}</div>}
+              <div style={{ color: '#cbd5e1' }}>Completed: <strong>{visDone.length}</strong> · Unavailable: <strong>{visUnavail}</strong>{visionStats ? ` (pre-checked ${visionStats.available} avail)` : ''} · Accuracy (Bogus vs Non-Bogus): <strong>{vAcc !== null ? `${vAcc}% (${vTp + vTn}/${visDone.length})` : 'n/a'}</strong> · Matrix (Bogus=Pos): <strong>TP={vTp}, FP={vFp}, FN={vFn}, TN={vTn}</strong></div>
+              <div style={{ color: '#94a3b8', marginTop: 2, fontSize: 10, fontFamily: 'monospace' }}>Tokens: {vTot.toLocaleString()} (in={vPrompt}, out={vComp}, thinking={vThink}) · Est. Paid Cost: ${vCost.toFixed(6)} ({visDone.length > 0 ? `$${(vCost / visDone.length).toFixed(6)}/obj` : 'n/a'}; $0.00 actual on free tier)</div>
+            </div>
+          )}
+
+          <div style={{ overflowX: 'auto', maxHeight: 460 }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11, textAlign: 'left' }}>
-              <thead>
-                <tr style={{ borderBottom: '1px solid #1e293b', color: '#94a3b8', fontFamily: 'monospace', fontSize: 10 }}>
-                  <th style={{ padding: '6px 8px' }}>Object</th>
-                  <th style={{ padding: '6px 8px' }}>Label &amp; Source</th>
-                  <th style={{ padding: '6px 8px' }}>Dets / Score Field</th>
-                  <th style={{ padding: '6px 8px' }}>SIMBAD (3″ &amp; otype)</th>
-                  <th style={{ padding: '6px 8px' }}>Gaia DR3 (3″)</th>
-                  <th style={{ padding: '6px 8px' }}>SkyBoT / MPC</th>
-                  <th style={{ padding: '6px 8px' }}>Decision</th>
-                  <th style={{ padding: '6px 8px' }}>Vision</th>
-                  <th style={{ padding: '6px 8px' }}>Breakdown</th>
-                </tr>
-              </thead>
+              <thead><tr style={{ borderBottom: '1px solid #1e293b', color: '#94a3b8', fontFamily: 'monospace', fontSize: 10 }}><th style={{ padding: '6px 8px' }}>Object</th><th style={{ padding: '6px 8px' }}>Label &amp; Source</th><th style={{ padding: '6px 8px' }}>Dets / Field</th><th style={{ padding: '6px 8px' }}>SIMBAD (3″)</th><th style={{ padding: '6px 8px' }}>Gaia DR3 (3″)</th><th style={{ padding: '6px 8px' }}>SkyBoT / MPC</th><th style={{ padding: '6px 8px' }}>Decision</th><th style={{ padding: '6px 8px' }}>Vision</th><th style={{ padding: '6px 8px' }}>Details</th></tr></thead>
               <tbody>
                 {evaluated.map((row) => {
                   const v = variantTab === 'first_alert' ? row.firstAlert : row.first3Days
-                  const sim = v.candidate.crossMatch.simbad
-                  const gaia = v.candidate.crossMatch.gaia
-                  const sky = v.candidate.crossMatch.skybot
-                  const ssDist = v.candidate.ztfMetrics?.ssDistArcsec
-                  const visRes = visionResults[row.seed.oid]
-                  const isExpanded = Boolean(expandedRows[row.seed.oid])
-                  const valShown =
-                    v.rbFieldUsed === 'DRB'
-                      ? `DRB ${v.candidate.ztfMetrics?.medianDrb?.toFixed(2)} (>=${v.rbThresholdUsed?.toFixed(2)})`
-                      : v.rbFieldUsed === 'RB'
-                        ? `RB ${v.candidate.ztfMetrics?.medianRb?.toFixed(2)} (>=${v.rbThresholdUsed?.toFixed(2)})`
-                        : 'n/a'
-
+                  const sim = v.candidate.crossMatch.simbad; const gaia = v.candidate.crossMatch.gaia; const sky = v.candidate.crossMatch.skybot
+                  const ssDist = v.candidate.ztfMetrics?.ssDistArcsec; const vis = visionResults[row.seed.oid]; const exp = Boolean(expandedRows[row.seed.oid])
+                  const valShown = v.rbFieldUsed === 'DRB' ? `DRB ${v.candidate.ztfMetrics?.medianDrb?.toFixed(3)}` : v.rbFieldUsed === 'RB' ? `RB ${v.candidate.ztfMetrics?.medianRb?.toFixed(3)}` : 'n/a'
                   return (
                     <>
                       <tr key={row.seed.oid} style={{ borderBottom: '1px solid rgba(30,41,59,0.65)', color: '#e2e8f0' }}>
-                        <td style={{ padding: '6px 8px', fontFamily: 'monospace', fontWeight: 700 }}>
-                          <a href={v.candidate.evidence.explorerUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#38bdf8', display: 'inline-flex', alignItems: 'center', gap: 3, textDecoration: 'none' }}>
-                            {row.seed.oid} <ExternalLink size={10} />
-                          </a>
-                        </td>
-                        <td style={{ padding: '6px 8px' }}>
-                          <div style={{ fontWeight: 700 }}>{row.seed.labelText}{row.seed.iauId ? ` (${row.seed.iauId})` : ''}</div>
-                          <div style={{ fontSize: 9, color: row.seed.labelSource.startsWith('TNS') ? '#34d399' : '#94a3b8' }}>
-                            {row.seed.labelSource}
-                          </div>
-                        </td>
-                        <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>
-                          {v.truncatedDetections}/{v.totalDetectionsAvailable} · {valShown}
-                        </td>
-                        <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>
-                          <span style={{ color: v.simbadTypeMatch === 'type_match' ? '#34d399' : v.simbadTypeMatch === 'other_match' ? '#38bdf8' : sim.status === 'not_run' ? '#fbbf24' : '#94a3b8' }}>
-                            {sim.status === 'match'
-                              ? `${sim.matches[0]?.mainId} [${v.simbadMatchedOtype}] (${v.simbadTypeMatch})`
-                              : sim.status}
-                          </span>
-                          {sim.status === 'not_run' && <div style={{ fontSize: 9, color: '#fda4af' }}>{sim.rawSummary}</div>}
-                        </td>
-                        <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>
-                          <span style={{ color: gaia.status === 'match' ? '#34d399' : gaia.status === 'not_run' ? '#fbbf24' : '#94a3b8' }}>
-                            {gaia.status === 'match' ? `${gaia.matchCount} star` : gaia.status}
-                          </span>
-                          {gaia.status === 'not_run' && <div style={{ fontSize: 9, color: '#fda4af' }}>{gaia.rawSummary}</div>}
-                        </td>
-                        <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>
-                          <span>
-                            {ssDist !== null && ssDist !== undefined ? `MPC ${ssDist}"` : 'MPC none'} · {sky.status === 'match' ? sky.matches[0]?.name : sky.status}
-                          </span>
-                          {sky.status === 'not_run' && <div style={{ fontSize: 9, color: '#fda4af' }}>{sky.rawSummary}</div>}
-                        </td>
-                        <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>
-                          <span style={{ color: v.triagedAsTransientCandidate ? '#34d399' : '#fbbf24', fontWeight: 700 }}>
-                            {v.triagedAsTransientCandidate ? 'CANDIDATE' : 'REJECTED'} ({v.candidate.skeptic.heuristicScore})
-                          </span>
-                        </td>
-                        <td style={{ padding: '6px 8px', fontFamily: 'monospace', fontSize: 10 }}>
-                          {visRes
-                            ? visRes.status === 'completed'
-                              ? `${visRes.prediction} (${visRes.usage.totalTokens}t)`
-                              : `${visRes.status}`
-                            : '—'}
-                          {visRes && visRes.status !== 'completed' && (
-                            <div style={{ fontSize: 8, color: '#fda4af', maxWidth: 140 }}>{visRes.reason.slice(0, 60)}</div>
-                          )}
-                        </td>
-                        <td style={{ padding: '6px 8px' }}>
-                          <button
-                            type="button"
-                            onClick={() => setExpandedRows((p) => ({ ...p, [row.seed.oid]: !p[row.seed.oid] }))}
-                            style={{ display: 'inline-flex', alignItems: 'center', gap: 3, background: '#1e293b', color: '#cbd5e1', padding: '3px 6px', borderRadius: 5, fontSize: 10 }}
-                          >
-                            {isExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
-                            <span>Details</span>
-                          </button>
-                        </td>
+                        <td style={{ padding: '6px 8px', fontFamily: 'monospace', fontWeight: 700 }}><a href={v.candidate.evidence.explorerUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#38bdf8', display: 'inline-flex', alignItems: 'center', gap: 3, textDecoration: 'none' }}>{row.seed.oid} <ExternalLink size={10} /></a></td>
+                        <td style={{ padding: '6px 8px' }}><div style={{ fontWeight: 700 }}>{row.seed.labelText}{row.seed.iauId ? ` (${row.seed.iauId})` : ''}</div><div style={{ fontSize: 9, color: row.seed.labelSource.startsWith('TNS') ? '#34d399' : '#94a3b8' }}>{row.seed.labelSource}</div></td>
+                        <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>{v.truncatedDetections}/{v.totalDetectionsAvailable} · {valShown}</td>
+                        <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}><span style={{ color: v.simbadTypeMatch === 'type_match' ? '#34d399' : v.simbadTypeMatch === 'other_match' ? '#38bdf8' : sim.status === 'not_run' ? '#fbbf24' : '#94a3b8' }}>{sim.status === 'match' ? `${sim.matches[0]?.mainId} [${v.simbadMatchedOtype}]` : sim.status}</span>{sim.status === 'not_run' && <div style={{ fontSize: 9, color: '#fda4af' }}>{sim.rawSummary}</div>}</td>
+                        <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}><span style={{ color: gaia.status === 'match' ? '#34d399' : gaia.status === 'not_run' ? '#fbbf24' : '#94a3b8' }}>{gaia.status === 'match' ? `${gaia.matchCount} star` : gaia.status}</span>{gaia.status === 'not_run' && <div style={{ fontSize: 9, color: '#fda4af' }}>{gaia.rawSummary}</div>}</td>
+                        <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>{ssDist != null ? `MPC ${ssDist}"` : 'MPC none'} · {sky.status === 'match' ? sky.matches[0]?.name : sky.status}{sky.status === 'not_run' && <div style={{ fontSize: 9, color: '#fda4af' }}>{sky.rawSummary}</div>}</td>
+                        <td style={{ padding: '6px 8px', fontFamily: 'monospace', color: row.seed.expectedClass === 'BOGUS_ARTIFACT' ? '#94a3b8' : v.triagedAsTransientCandidate ? '#34d399' : '#fbbf24', fontWeight: 700 }}>{row.seed.expectedClass === 'BOGUS_ARTIFACT' ? `DISAGREE_VIEW (${v.candidate.skeptic.heuristicScore})` : `${v.triagedAsTransientCandidate ? 'CANDIDATE' : 'REJECTED'} (${v.candidate.skeptic.heuristicScore})`}</td>
+                        <td style={{ padding: '6px 8px', fontFamily: 'monospace', fontSize: 10 }}>{vis ? (vis.status === 'completed' ? `${vis.prediction} (${vis.usage.totalTokens}t, th=${vis.usage.thinkingTokens})` : vis.status) : '—'}</td>
+                        <td style={{ padding: '6px 8px' }}><button type="button" onClick={() => setExpandedRows((p) => ({ ...p, [row.seed.oid]: !p[row.seed.oid] }))} style={{ display: 'inline-flex', alignItems: 'center', gap: 3, background: '#1e293b', color: '#cbd5e1', padding: '3px 6px', borderRadius: 5, fontSize: 10 }}>{exp ? <ChevronUp size={11} /> : <ChevronDown size={11} />}<span>Details</span></button></td>
                       </tr>
-                      {isExpanded && (
-                        <tr key={`${row.seed.oid}-detail`} style={{ background: '#020617', borderBottom: '1px solid #1e293b' }}>
+                      {exp && (
+                        <tr key={`${row.seed.oid}-d`} style={{ background: '#020617', borderBottom: '1px solid #1e293b' }}>
                           <td colSpan={9} style={{ padding: '10px 12px', fontSize: 10, fontFamily: 'monospace', color: '#cbd5e1' }}>
-                            <div style={{ marginBottom: 4, color: '#7dd3fc' }}>
-                              t0 MJD: {v.t0Mjd ?? 'n/a'} · t0 candid: {v.t0Candid ?? 'n/a'} · RB source: {v.rbFieldUsed} (from {v.variant} detections) · Rules:{' '}
-                              {v.candidate.skeptic.passedCount}P / {v.candidate.skeptic.flaggedCount}F / {v.candidate.skeptic.notRunCount}NR
-                            </div>
-                            <div style={{ marginBottom: 4 }}>
-                              <strong>Score breakdown ({v.candidate.skeptic.heuristicScore}/100):</strong>{' '}
-                              {v.candidate.skeptic.scoreBreakdown.map((s) => `${s.label}: ${s.points >= 0 ? '+' : ''}${s.points}`).join(' · ')}
-                            </div>
-                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                              {v.candidate.skeptic.rules.map((r) => (
-                                <span
-                                  key={r.id}
-                                  style={{
-                                    padding: '2px 6px',
-                                    borderRadius: 4,
-                                    background: '#0f172a',
-                                    border: '1px solid #1e293b',
-                                    color: r.status === 'PASS' ? '#34d399' : r.status === 'FLAG' ? '#f43f5e' : '#fbbf24',
-                                  }}
-                                >
-                                  {r.label}: {r.status} ({r.value})
-                                </span>
-                              ))}
-                            </div>
+                            <div style={{ marginBottom: 4, color: '#7dd3fc' }}>Rules: {v.rulesVersion} · t0 MJD: {v.t0Mjd ?? 'n/a'} · t0 candid: {v.t0Candid ?? 'n/a'} · {v.drbSelectionReason}</div>
+                            <div style={{ marginBottom: 4 }}><strong>Score ({v.candidate.skeptic.heuristicScore}/100):</strong> {v.candidate.skeptic.scoreBreakdown.map((s) => `${s.label}: ${s.points >= 0 ? '+' : ''}${s.points}`).join(' · ')}</div>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>{v.candidate.skeptic.rules.map((r) => <span key={r.id} style={{ padding: '2px 6px', borderRadius: 4, background: '#0f172a', border: '1px solid #1e293b', color: r.status === 'PASS' ? '#34d399' : r.status === 'FLAG' ? '#f43f5e' : '#fbbf24' }}>{r.label}: {r.status} ({r.value})</span>)}</div>
                           </td>
                         </tr>
                       )}
