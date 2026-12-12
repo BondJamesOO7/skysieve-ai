@@ -1018,8 +1018,9 @@ export default function App() {
               {tokenStats.avgCostPer1kExplainedUsd !== null ? `$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)}` : 'No LLM calls'}
             </div>
             <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2 }}>
-              Sample n = {tokenStats.objectsExplained} ($0.00 actual on free tier)
-            </div>
+             {tokenStats.objectsExplained < 100 ? Preliminary (n = ${tokenStats.objectsExplained} < 100); $0.00 actual on free tier:Sample n = tokenStats.objectsExplained(tokenStats.objectsExplained(
+               0.00 actual on free tier)}
+                          </div>
           </div>
         </section>
 
