@@ -1,6 +1,7 @@
-import { makeNotApplicableCrossMatch, runBatchCrossMatch } from './_lib/crossmatch.js'
+import { makeNotApplicableCrossMatch, makeSkippedCrossMatch, runBatchCrossMatch } from './_lib/crossmatch.js'
 import { evaluateSkepticRules } from './_lib/skeptic.js'
 import type {
+  CrossMatchBundle,
   LightCurvePoint,
   MotionTelemetry,
   ScanResponse,
@@ -8,8 +9,14 @@ import type {
 } from './_lib/types.js'
 
 export const config = {
-  maxDuration: 30,
+  maxDuration: 60,
 }
+
+// Time budget of the live sweep (the function may run up to maxDuration = 60 s).
+const SWEEP_TOTAL_MS = 55000
+const CROSSMATCH_ITEM_WORST_CASE_MS = 14000
+const CROSSMATCH_TIMEOUT_MS = 6000
+const CROSSMATCH_TOP_N = 10
 
 const DETAIL_CACHE_TTL_MS = 10 * 60 * 1000
 const scoutEphemerisCache = new Map<string, { expiresAt: number; data: ScoutEphFetchResult }>()
@@ -487,21 +494,50 @@ function computeSkySpread(candidates: SkyCandidate[], regionsQueried: number) {
 
 export default async function handler(req: any, res: any) {
   try {
+    const sweepStartedAt = Date.now()
     const mode = String(req?.query?.mode || 'all')
     const [nasaRaw, ztfPack] = await Promise.all([
       mode === 'ztf' ? Promise.resolve([]) : fetchNasaNeoScout(5),
       mode === 'nasa' ? Promise.resolve({ candidates: [], regionsActive: 0 }) : fetchZtfMultiRegionAlerts(),
     ])
 
-    const ztfCrossMatchMap = await runBatchCrossMatch(
-      ztfPack.candidates.map((c) => ({
-        id: c.id,
-        ra: c.ra,
-        dec: c.dec,
-        epochIso: c.lastSeenUtc.replace(' UTC', ':00Z').replace(' ', 'T'),
-      })),
-      { maxBudgetMs: 6500, concurrency: 2, spacingMs: 60, timeoutMs: 3800 },
-    )
+    const toEpochIso = (lastSeenUtc: string) => lastSeenUtc.replace(' UTC', ':00Z').replace(' ', 'T')
+
+    // 1) Rank ZTF candidates with the Skeptic rules BEFORE any catalog query (cross-match marked "pending"),
+    //    so the limited time budget is spent on the most promising candidates first.
+    const rankedZtf = ztfPack.candidates
+      .map((c) => {
+        const provisional = evaluateSkepticRules({
+          id: c.id,
+          archive: c.archive,
+          detections: c.detections,
+          apparentMagnitude: c.apparentMagnitude,
+          apparentMagnitudeBand: c.apparentMagnitudeBand,
+          scoutMetrics: c.scoutMetrics,
+          ztfMetrics: c.ztfMetrics,
+          crossMatch: makeSkippedCrossMatch(c.ra, c.dec, toEpochIso(c.lastSeenUtc), 'pending_priority_ranking'),
+          evidence: c.evidence,
+        })
+        return { c, score: provisional.heuristicScore }
+      })
+      .sort((a, b) => b.score - a.score)
+
+    // 2) Cross-match only the top N, within a time budget derived from what is left of the function limit.
+    const elapsedMs = Date.now() - sweepStartedAt
+    const batchBudgetMs = Math.max(5000, Math.min(20000, SWEEP_TOTAL_MS - elapsedMs - CROSSMATCH_ITEM_WORST_CASE_MS))
+    const topZtf = rankedZtf.slice(0, CROSSMATCH_TOP_N)
+    const ztfCrossMatchMap: Map<string, CrossMatchBundle> =
+      topZtf.length > 0
+        ? await runBatchCrossMatch(
+            topZtf.map(({ c }) => ({ id: c.id, ra: c.ra, dec: c.dec, epochIso: toEpochIso(c.lastSeenUtc) })),
+            { maxBudgetMs: batchBudgetMs, concurrency: 3, spacingMs: 60, timeoutMs: CROSSMATCH_TIMEOUT_MS },
+          )
+        : new Map<string, CrossMatchBundle>()
+
+    // 3) The rest is reported honestly as "not run" (it can still be checked one by one with "Run Now").
+    for (const { c } of rankedZtf.slice(CROSSMATCH_TOP_N)) {
+      ztfCrossMatchMap.set(c.id, makeSkippedCrossMatch(c.ra, c.dec, toEpochIso(c.lastSeenUtc), `outside_top_${CROSSMATCH_TOP_N}_by_priority`))
+    }
 
     const rawCombined = [...nasaRaw, ...ztfPack.candidates]
     const candidates: SkyCandidate[] = rawCombined
