@@ -27,9 +27,7 @@ import {
 import type { ExplainResponse, MeasuredTokenStats, ScanResponse, SkyCandidate } from '../api/_lib/types'
 import { ArchivalBacktestPanel } from './components/ArchivalBacktestPanel'
 import { CandidateEvidenceAside } from './components/CandidateEvidenceAside'
-import { GlobalStyles } from './components/GlobalStyles'
-import { Landing, SOURCES, STAGES } from './components/Landing'
-import { CONSTELLATIONS, projectAitoff } from './lib/aitoff'
+import { CONSTELLATIONS, GlobalStyles, Landing, projectAitoff, SOURCES, STAGES } from './components/Landing'
 import {
   computePlus12hPosition,
   DEFAULT_OBSERVATORY,
