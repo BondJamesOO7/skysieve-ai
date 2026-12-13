@@ -819,7 +819,8 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
             fontSize: 'clamp(46px, 9vw, 104px)',
             lineHeight: 1.02,
             fontWeight: 700,
-            letterSpacing: '-0.03em',
+            letterSpacing: '-0.02em',
+            wordSpacing: '0.12em',
           }}
         >
           Sift the{' '}
