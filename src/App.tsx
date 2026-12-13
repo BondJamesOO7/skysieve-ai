@@ -1,12 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Compass,
   Copy,
   Cpu,
   Database,
+  ExternalLink,
   Filter,
+  FlaskConical,
   Info,
   Loader2,
   Orbit,
@@ -23,6 +27,9 @@ import {
 import type { ExplainResponse, MeasuredTokenStats, ScanResponse, SkyCandidate } from '../api/_lib/types'
 import { ArchivalBacktestPanel } from './components/ArchivalBacktestPanel'
 import { CandidateEvidenceAside } from './components/CandidateEvidenceAside'
+import { GlobalStyles } from './components/GlobalStyles'
+import { Landing, SOURCES, STAGES } from './components/Landing'
+import { CONSTELLATIONS, projectAitoff } from './lib/aitoff'
 import {
   computePlus12hPosition,
   DEFAULT_OBSERVATORY,
@@ -30,36 +37,29 @@ import {
   type VisibilityReport,
 } from './lib/astronomy'
 
-const CONSTELLATIONS: Array<{ name: string; stars: Array<[number, number]> }> = [
-  { name: 'Orion', stars: [[88.8, 7.4], [81.3, 6.3], [84.0, -1.2], [85.2, -1.9], [86.9, -2.0], [86.9, -9.7], [78.6, -8.2]] },
-  { name: 'Ursa Major', stars: [[165.9, 61.8], [165.5, 56.4], [178.5, 53.7], [183.9, 57.0], [193.5, 55.9], [200.9, 54.9], [206.9, 49.3]] },
-  { name: 'Crux', stars: [[186.6, -63.1], [187.8, -57.1], [183.8, -58.7], [191.9, -59.7]] },
-  { name: 'Scorpius', stars: [[241.4, -19.8], [247.4, -26.4], [252.5, -34.3], [263.4, -37.1], [264.3, -43.0]] },
-  { name: 'Cygnus', stars: [[310.4, 45.3], [305.6, 40.3], [292.7, 27.9], [296.2, 45.1], [311.6, 33.9]] },
-]
+const REPO_URL = 'https://github.com/BondJamesOO7/skysieve-ai'
 
-function projectAitoff(
-  ra: number,
-  dec: number,
-  width: number,
-  height: number,
-  centerRa = 180,
-  zoom = 1,
-) {
-  const wrappedDelta = ((((ra - centerRa + 180) % 360) + 360) % 360) - 180
-  const lon = wrappedDelta * (Math.PI / 180)
-  const lat = Math.max(-89.5, Math.min(89.5, dec)) * (Math.PI / 180)
-  const halfLon = lon / 2
-  const denom = Math.sqrt(1 + Math.cos(lat) * Math.cos(halfLon))
-  const normX = (2 * Math.cos(lat) * Math.sin(halfLon)) / denom / 2
-  const normY = Math.sin(lat) / denom
-  const rx = width * 0.455 * zoom
-  const ry = height * 0.43 * zoom
-  return {
-    x: width * 0.5 + normX * rx,
-    y: height * 0.5 - normY * ry,
-  }
+type Route = 'landing' | 'observatory' | 'benchmark' | 'about'
+type View = Exclude<Route, 'landing'>
+
+const ROUTE_HASH: Record<Route, string> = {
+  landing: '#/',
+  observatory: '#/observatory',
+  benchmark: '#/benchmark',
+  about: '#/about',
 }
+
+function parseRoute(hash: string): Route {
+  const key = hash.replace(/^#\/?/, '').split(/[?&/]/)[0].toLowerCase()
+  if (key === 'observatory' || key === 'benchmark' || key === 'about') return key
+  return 'landing'
+}
+
+const TABS: Array<{ id: View; label: string; icon: typeof Compass }> = [
+  { id: 'observatory', label: 'Observatory', icon: Compass },
+  { id: 'benchmark', label: 'Benchmark', icon: FlaskConical },
+  { id: 'about', label: 'About & limits', icon: Info },
+]
 
 function playCosmicPing(
   audioCtxRef: React.MutableRefObject<AudioContext | null>,
@@ -100,10 +100,12 @@ function SkyDomeCanvas({
   candidates,
   selectedId,
   onSelect,
+  height = 360,
 }: {
   candidates: SkyCandidate[]
   selectedId: string | null
   onSelect: (id: string) => void
+  height?: number | string
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const [hoveredId, setHoveredId] = useState<string | null>(null)
@@ -152,6 +154,11 @@ function SkyDomeCanvas({
     const start = performance.now()
 
     const render = (now: number) => {
+      // Skip drawing while the view is hidden (landing page or another tab is showing).
+      if (!canvas.isConnected || canvas.offsetParent === null) {
+        animId = requestAnimationFrame(render)
+        return
+      }
       const dpr = window.devicePixelRatio || 1
       const rect = canvas.getBoundingClientRect()
       const w = Math.max(320, Math.floor(rect.width))
@@ -400,7 +407,7 @@ function SkyDomeCanvas({
       style={{
         position: 'relative',
         width: '100%',
-        height: 360,
+        height,
         borderRadius: 18,
         overflow: 'hidden',
         border: '1px solid rgba(56, 189, 248, 0.25)',
@@ -477,6 +484,7 @@ function SkyDomeCanvas({
       </div>
 
       <div
+        className="ss-sky-zoom"
         style={{
           position: 'absolute',
           top: 10,
@@ -610,10 +618,10 @@ function LightCurveChart({ candidate }: { candidate: SkyCandidate }) {
   )
 }
 
-export default function App() {
+function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => void }) {
   const [data, setData] = useState<ScanResponse | null>(null)
   const [scanError, setScanError] = useState<string | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(false)
   const [mode, setMode] = useState<'all' | 'nasa' | 'ztf'>('all')
   const [onlyNoCatalogMatch, setOnlyNoCatalogMatch] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -660,10 +668,6 @@ export default function App() {
       { timeout: 6000 },
     )
   }
-
-  useEffect(() => {
-    requestBrowserLocation()
-  }, [])
 
   const handleSelectCandidate = (item: SkyCandidate, scrollToSwarm = false) => {
     setSelectedId(item.id)
@@ -765,10 +769,22 @@ export default function App() {
     }
   }
 
+  // The first sweep (and the location request) start only when the Observatory tab is first shown,
+  // so visitors of the landing page do not trigger any external request.
+  const startedRef = useRef(false)
   useEffect(() => {
+    if (view !== 'observatory' || startedRef.current) return
+    startedRef.current = true
+    requestBrowserLocation()
     void runScan('all')
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [view])
+
+  const [telemetryOpen, setTelemetryOpen] = useState(false)
+  const [benchmarkVisited, setBenchmarkVisited] = useState(view === 'benchmark')
+  useEffect(() => {
+    if (view === 'benchmark') setBenchmarkVisited(true)
+  }, [view])
 
   const candidates = (data?.candidates ?? []).filter((c) => {
     if (onlyNoCatalogMatch) {
@@ -802,174 +818,199 @@ export default function App() {
 
   const crossMatchAllUnavailable =
     data !== null && data.batchStats.crossMatchRanCount === 0 && data.batchStats.crossMatchUnavailableCount > 0
+  const modeLabel = (m: 'all' | 'nasa' | 'ztf') => (m === 'all' ? 'All streams' : m === 'nasa' ? 'NASA JPL Scout' : 'ZTF / ALeRCE')
+  const panel = {
+    borderRadius: 18,
+    border: '1px solid rgba(148, 163, 184, 0.16)',
+    background: 'rgba(15, 23, 42, 0.6)',
+  } as const
 
   return (
-    <div style={{ minHeight: '100vh', color: '#f1f5f9' }}>
+    <div style={{ minHeight: '100vh', color: '#f1f5f9', display: 'flex', flexDirection: 'column' }}>
       <header
         style={{
           borderBottom: '1px solid rgba(56, 189, 248, 0.16)',
-          background: 'rgba(5, 8, 17, 0.92)',
-          backdropFilter: 'blur(12px)',
+          background: 'rgba(5, 8, 17, 0.88)',
+          backdropFilter: 'blur(14px)',
           position: 'sticky',
           top: 0,
           zIndex: 30,
         }}
       >
-        <div
-          style={{
-            maxWidth: 1320,
-            margin: '0 auto',
-            padding: '12px 16px',
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div className="ss-header" style={{ maxWidth: 1320, margin: '0 auto', padding: '10px 16px' }}>
+          <button
+            type="button"
+            onClick={() => navigate('landing')}
+            title="Back to the start page"
+            aria-label="SkySieve AI, back to the start page"
+            style={{ display: 'flex', alignItems: 'center', gap: 10, background: 'transparent', color: 'inherit', padding: 0, cursor: 'pointer' }}
+          >
             <div
               style={{
-                width: 40,
-                height: 40,
+                width: 38,
+                height: 38,
                 borderRadius: 12,
-                background: 'linear-gradient(135deg, rgba(56,189,248,0.22), rgba(99,102,241,0.22))',
-                border: '1px solid rgba(56,189,248,0.38)',
+                background: 'linear-gradient(135deg, rgba(56,189,248,0.22), rgba(251,191,36,0.2))',
+                border: '1px solid rgba(125,211,252,0.4)',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                color: '#38bdf8',
+                color: '#7dd3fc',
                 flexShrink: 0,
               }}
             >
-              <Telescope size={20} />
+              <Telescope size={19} />
             </div>
-            <div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-                <span style={{ fontSize: 18, fontWeight: 800, letterSpacing: '-0.02em', color: '#fff' }}>SkySieve AI</span>
-                <span
-                  style={{
-                    fontSize: 10,
-                    fontWeight: 700,
-                    letterSpacing: '0.06em',
-                    padding: '2px 8px',
-                    borderRadius: 999,
-                    background: crossMatchAllUnavailable ? 'rgba(245, 158, 11, 0.16)' : 'rgba(16,185,129,0.16)',
-                    color: crossMatchAllUnavailable ? '#fcd34d' : '#34d399',
-                    border: crossMatchAllUnavailable ? '1px solid rgba(245, 158, 11, 0.38)' : '1px solid rgba(16,185,129,0.35)',
-                  }}
+            <span className="ss-serif" style={{ fontSize: 20, fontWeight: 700, letterSpacing: '-0.01em', color: '#fff' }}>
+              SkySieve <span style={{ color: '#fbbf24' }}>AI</span>
+            </span>
+          </button>
+
+          <nav className="ss-tabs" aria-label="Sections">
+            {TABS.map((t) => {
+              const Icon = t.icon
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  className="ss-tab"
+                  aria-current={view === t.id ? 'page' : undefined}
+                  onClick={() => navigate(t.id)}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
                 >
-                  {crossMatchAllUnavailable
-                    ? '● PARTIAL VERIFICATION (CROSS-MATCH UNAVAILABLE)'
-                    : '● VERIFIABLE 5-STAGE PIPELINE'}
-                </span>
-              </div>
-              <p style={{ margin: '2px 0 0', fontSize: 12, color: '#94a3b8' }}>
-                Live ZTF / ALeRCE &amp; NASA JPL Scout triage with SIMBAD/Gaia/SkyBoT cross-match, local visibility, and verifiable links
-              </p>
-            </div>
-          </div>
+                  <Icon size={14} />
+                  <span>{t.label}</span>
+                </button>
+              )
+            })}
+          </nav>
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-            <button
-              type="button"
-              onClick={() => {
-                const next = !sonarEnabled
-                setSonarEnabled(next)
-                if (next) playCosmicPing(audioCtxRef, selected?.skeptic.heuristicScore ?? 75, true)
-              }}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 5,
-                padding: '6px 10px',
-                borderRadius: 9,
-                fontSize: 11,
-                fontWeight: 700,
-                cursor: 'pointer',
-                background: sonarEnabled ? 'rgba(16, 185, 129, 0.18)' : 'rgba(30, 41, 59, 0.85)',
-                color: sonarEnabled ? '#34d399' : '#94a3b8',
-                border: sonarEnabled ? '1px solid rgba(16, 185, 129, 0.45)' : '1px solid #334155',
-              }}
-            >
-              {sonarEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
-              <span>Sonar {sonarEnabled ? 'ON' : 'OFF'}</span>
-            </button>
-
-            {(['all', 'nasa', 'ztf'] as const).map((m) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => {
-                  setMode(m)
-                  void runScan(m)
-                }}
-                style={{
-                  padding: '6px 11px',
-                  borderRadius: 9,
-                  fontSize: 11,
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  background: mode === m ? '#38bdf8' : 'rgba(30, 41, 59, 0.85)',
-                  color: mode === m ? '#020617' : '#cbd5e1',
-                  border: mode === m ? '1px solid #38bdf8' : '1px solid #334155',
-                }}
-              >
-                {m === 'all' ? 'All Sky Streams' : m === 'nasa' ? 'NASA JPL Scout' : 'ZTF / ALeRCE'}
-              </button>
-            ))}
-
-            <button
-              type="button"
-              disabled={loading}
-              onClick={() => void runScan(mode)}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 6,
-                padding: '6px 12px',
-                borderRadius: 9,
-                fontSize: 11,
-                fontWeight: 700,
-                cursor: loading ? 'wait' : 'pointer',
-                background: 'rgba(56, 189, 248, 0.14)',
-                color: '#7dd3fc',
-                border: '1px solid rgba(56, 189, 248, 0.35)',
-              }}
-            >
-              <RefreshCw size={13} />
-              <span>{loading ? 'Querying...' : 'Run Sweep'}</span>
-            </button>
-          </div>
+          <span
+            className="ss-hide-sm"
+            style={{
+              fontSize: 10,
+              fontWeight: 700,
+              letterSpacing: '0.06em',
+              padding: '4px 10px',
+              borderRadius: 999,
+              background: crossMatchAllUnavailable ? 'rgba(245, 158, 11, 0.16)' : 'rgba(16,185,129,0.14)',
+              color: crossMatchAllUnavailable ? '#fcd34d' : '#34d399',
+              border: crossMatchAllUnavailable ? '1px solid rgba(245, 158, 11, 0.38)' : '1px solid rgba(16,185,129,0.35)',
+            }}
+          >
+            {crossMatchAllUnavailable ? '● PARTIAL VERIFICATION (CROSS-MATCH UNAVAILABLE)' : '● VERIFIABLE 5-STAGE PIPELINE'}
+          </span>
         </div>
       </header>
 
-      <main style={{ maxWidth: 1320, margin: '0 auto', padding: '18px 16px', display: 'flex', flexDirection: 'column', gap: 18 }}>
-        {scanError && (
-          <div style={{ borderRadius: 12, border: '1px solid rgba(244, 63, 94, 0.5)', background: 'rgba(244, 63, 94, 0.14)', padding: '12px 14px', fontSize: 12, color: '#fecdd3' }}>
-            <strong>Sweep API Error:</strong> {scanError}
-          </div>
-        )}
-
-        <section>
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 700, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#7dd3fc' }}>
-              <Compass size={15} />
-              <span>Aitoff All-Sky Projection &amp; +12h Linear Motion Vectors · {geoStatus}</span>
+      <main style={{ maxWidth: 1320, margin: '0 auto', padding: '18px 16px 28px', width: '100%', boxSizing: 'border-box', flex: 1 }}>
+        {/* ---------------- Observatory tab (kept mounted so nothing is lost when switching tabs) ---------------- */}
+        <div style={{ display: view === 'observatory' ? 'flex' : 'none', flexDirection: 'column', gap: 18 }}>
+          {scanError && (
+            <div style={{ borderRadius: 12, border: '1px solid rgba(244, 63, 94, 0.5)', background: 'rgba(244, 63, 94, 0.14)', padding: '12px 14px', fontSize: 12, color: '#fecdd3' }}>
+              <strong>Sweep API Error:</strong> {scanError}
             </div>
-            <span style={{ fontSize: 11, fontFamily: 'monospace', color: '#94a3b8' }}>
-              {data?.scannedAt ? `LAST SWEEP: ${data.scannedAt.replace('T', ' ').slice(0, 19)} UTC` : 'INITIALIZING...'}
-            </span>
+          )}
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+            <div
+              role="group"
+              aria-label="Sky stream"
+              style={{ display: 'inline-flex', gap: 2, padding: 3, borderRadius: 12, background: 'rgba(15, 23, 42, 0.8)', border: '1px solid #1e293b' }}
+            >
+              {(['all', 'nasa', 'ztf'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => {
+                    setMode(m)
+                    void runScan(m)
+                  }}
+                  style={{
+                    padding: '7px 13px',
+                    borderRadius: 9,
+                    fontSize: 12,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    background: mode === m ? '#38bdf8' : 'transparent',
+                    color: mode === m ? '#020617' : '#cbd5e1',
+                  }}
+                >
+                  {modeLabel(m)}
+                </button>
+              ))}
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !sonarEnabled
+                  setSonarEnabled(next)
+                  if (next) playCosmicPing(audioCtxRef, selected?.skeptic.heuristicScore ?? 75, true)
+                }}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '7px 12px',
+                  borderRadius: 10,
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  background: sonarEnabled ? 'rgba(16, 185, 129, 0.18)' : 'rgba(30, 41, 59, 0.85)',
+                  color: sonarEnabled ? '#34d399' : '#94a3b8',
+                  border: sonarEnabled ? '1px solid rgba(16, 185, 129, 0.45)' : '1px solid #334155',
+                }}
+              >
+                {sonarEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
+                <span>Sonar {sonarEnabled ? 'ON' : 'OFF'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => void runScan(mode)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '7px 14px',
+                  borderRadius: 10,
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: loading ? 'wait' : 'pointer',
+                  background: 'rgba(56, 189, 248, 0.16)',
+                  color: '#7dd3fc',
+                  border: '1px solid rgba(56, 189, 248, 0.38)',
+                }}
+              >
+                <RefreshCw size={14} className={loading ? 'ss-spin' : undefined} />
+                <span>{loading ? 'Querying...' : 'Run sweep'}</span>
+              </button>
+            </div>
           </div>
-          <SkyDomeCanvas
-            candidates={candidates}
-            selectedId={selected?.id ?? null}
-            onSelect={(id) => {
-              const found = candidates.find((c) => c.id === id)
-              if (found) handleSelectCandidate(found, true)
-            }}
-          />
-        </section>
+
+          <section>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 700, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#7dd3fc' }}>
+                <Compass size={15} />
+                <span>All-sky view · Aitoff projection · +12h linear motion vectors</span>
+              </div>
+              <span style={{ fontSize: 11, fontFamily: 'monospace', color: '#94a3b8' }}>
+                {data?.scannedAt ? `LAST SWEEP: ${data.scannedAt.replace('T', ' ').slice(0, 19)} UTC` : 'INITIALIZING...'}
+              </span>
+            </div>
+            <SkyDomeCanvas
+              height="clamp(320px, 34vw, 450px)"
+              candidates={candidates}
+              selectedId={selected?.id ?? null}
+              onSelect={(id) => {
+                const found = candidates.find((c) => c.id === id)
+                if (found) handleSelectCandidate(found, true)
+              }}
+            />
+            <div style={{ marginTop: 6, fontSize: 11, color: '#64748b' }}>{geoStatus}</div>
+          </section>
 
         <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 12 }}>
           <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
@@ -1010,11 +1051,11 @@ export default function App() {
             </div>
           </div>
 
-          <div style={{ borderRadius: 16, border: '1px solid rgba(192, 132, 252, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
+          <div style={{ borderRadius: 16, border: '1px solid rgba(147, 197, 253, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <Cpu size={14} color="#c084fc" /> <span>Est. Cost / 1k Explained (Paid Rates)</span>
+              <Cpu size={14} color="#93c5fd" /> <span>Est. Cost / 1k Explained (Paid Rates)</span>
             </div>
-            <div style={{ marginTop: 8, fontSize: 24, fontWeight: 800, color: '#c084fc' }}>
+            <div style={{ marginTop: 8, fontSize: 24, fontWeight: 800, color: '#93c5fd' }}>
               {tokenStats.avgCostPer1kExplainedUsd !== null ? `$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)}` : 'No LLM calls'}
             </div>
             <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2 }}>
@@ -1024,55 +1065,77 @@ export default function App() {
                             </div>
                 </section>
 
-        <section
-          style={{
-            borderRadius: 18,
-            border: '1px solid rgba(56, 189, 248, 0.28)',
-            background: 'linear-gradient(90deg, rgba(12,74,110,0.36), rgba(15,23,42,0.88), rgba(49,46,129,0.36))',
-            padding: 18,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, fontWeight: 800, letterSpacing: '0.07em', textTransform: 'uppercase', color: '#38bdf8' }}>
-            <Sparkles size={14} />
-            <span>Measured LLM Telemetry &amp; Cost Accounting</span>
-            <span style={{ padding: '2px 7px', borderRadius: 999, background: 'rgba(245, 158, 11, 0.2)', color: '#fcd34d', border: '1px solid rgba(245, 158, 11, 0.45)' }}>
-              {tokenStats.objectsExplained < 100 ? `PROJECTION DISABLED (n = ${tokenStats.objectsExplained} < 100)` : `MEASURED (n = ${tokenStats.objectsExplained})`}
-            </span>
-          </div>
-          <p style={{ margin: '6px 0 0', fontSize: 13, color: '#cbd5e1' }}>
-            Deterministic sweep (Scout, ALeRCE, Cross-Match, SkyBoT, Orbit Linker, Skeptic rules) costs <strong>$0.00 in LLM tokens per scanned object</strong>.
-            LLM tokens are used only per explained object ({tokenStats.lastModel ? `model: ${tokenStats.lastModel}` : 'awaiting first call'}), with costs estimated at paid rates ($0.00 actual spend on Google AI Studio free tier).
-          </p>
+          <section style={{ ...panel, border: '1px solid rgba(56, 189, 248, 0.22)', background: 'linear-gradient(90deg, rgba(12,74,110,0.28), rgba(15,23,42,0.85), rgba(30,41,90,0.28))' }}>
+            <button
+              type="button"
+              onClick={() => setTelemetryOpen((v) => !v)}
+              aria-expanded={telemetryOpen}
+              style={{
+                width: '100%',
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                padding: '14px 18px',
+                background: 'transparent',
+                color: 'inherit',
+                cursor: 'pointer',
+                textAlign: 'left',
+              }}
+            >
+              <span style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, fontSize: 11, fontWeight: 800, letterSpacing: '0.07em', textTransform: 'uppercase', color: '#38bdf8' }}>
+                <Sparkles size={14} />
+                <span>Measured LLM telemetry &amp; cost accounting</span>
+                <span style={{ padding: '2px 7px', borderRadius: 999, background: 'rgba(245, 158, 11, 0.2)', color: '#fcd34d', border: '1px solid rgba(245, 158, 11, 0.45)' }}>
+                  {tokenStats.objectsExplained < 100 ? `PROJECTION DISABLED (n = ${tokenStats.objectsExplained} < 100)` : `MEASURED (n = ${tokenStats.objectsExplained})`}
+                </span>
+              </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12, color: '#94a3b8' }}>
+                <span style={{ fontFamily: 'monospace' }}>
+                  {tokenStats.totalTokens.toLocaleString()} tokens · ${tokenStats.measuredCostUsd.toFixed(6)} est.
+                </span>
+                {telemetryOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+              </span>
+            </button>
 
-          <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid rgba(148,163,184,0.16)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
-            <div>
-              <div style={{ fontSize: 11, color: '#94a3b8' }}>Session Measured LLM Usage (n = {tokenStats.objectsExplained})</div>
-              <div style={{ marginTop: 2, fontSize: 18, fontWeight: 800, color: '#34d399' }}>
-                {tokenStats.totalTokens.toLocaleString()} tokens · ${tokenStats.measuredCostUsd.toFixed(6)} est.
+            {telemetryOpen && (
+              <div style={{ padding: '0 18px 18px' }}>
+                <p style={{ margin: '0 0 6px', fontSize: 13, color: '#cbd5e1' }}>
+                  Deterministic sweep (Scout, ALeRCE, Cross-Match, SkyBoT, Orbit Linker, Skeptic rules) costs <strong>$0.00 in LLM tokens per scanned object</strong>.
+                  LLM tokens are used only per explained object ({tokenStats.lastModel ? `model: ${tokenStats.lastModel}` : 'awaiting first call'}), with costs estimated at paid rates ($0.00 actual spend on Google AI Studio free tier).
+                </p>
+                <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid rgba(148,163,184,0.16)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+                  <div>
+                    <div style={{ fontSize: 11, color: '#94a3b8' }}>Session measured LLM usage (n = {tokenStats.objectsExplained})</div>
+                    <div style={{ marginTop: 2, fontSize: 18, fontWeight: 800, color: '#34d399' }}>
+                      {tokenStats.totalTokens.toLocaleString()} tokens · ${tokenStats.measuredCostUsd.toFixed(6)} est.
+                    </div>
+                    <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
+                      {tokenStats.promptTokens} in / {tokenStats.completionTokens} out · {tokenStats.pricingBasis ?? 'not yet measured'}
+                    </div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 11, color: '#94a3b8' }}>Large-scale dollar projection</div>
+                    <div style={{ marginTop: 2, fontSize: 15, fontWeight: 800, color: '#fcd34d' }}>
+                      {tokenStats.objectsExplained >= 100 && tokenStats.avgCostPer1kExplainedUsd !== null
+                        ? `~$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)} per 1k explained (est. paid rates)`
+                        : `Disabled until n >= 100 explanations (current n = ${tokenStats.objectsExplained})`}
+                    </div>
+                    <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
+                      Avoids extrapolating multi-million object budgets from tiny samples.
+                    </div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 11, color: '#94a3b8' }}>Per-scanned vs per-explained cost</div>
+                    <div style={{ marginTop: 3, fontSize: 12, fontWeight: 600, color: '#e2e8f0' }}>
+                      Scanned: $0.000/1k · Explained: {tokenStats.avgCostPer1kExplainedUsd !== null ? `$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)}/1k (est. paid)` : 'n/a'}
+                    </div>
+                  </div>
+                </div>
               </div>
-              <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
-                {tokenStats.promptTokens} in / {tokenStats.completionTokens} out · {tokenStats.pricingBasis ?? 'not yet measured'}
-              </div>
-            </div>
-            <div>
-              <div style={{ fontSize: 11, color: '#94a3b8' }}>Large-Scale Dollar Projection</div>
-              <div style={{ marginTop: 2, fontSize: 15, fontWeight: 800, color: '#fcd34d' }}>
-                {tokenStats.objectsExplained >= 100 && tokenStats.avgCostPer1kExplainedUsd !== null
-                  ? `~$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)} per 1k explained (est. paid rates)`
-                  : `Disabled until n >= 100 explanations (current n = ${tokenStats.objectsExplained})`}
-              </div>
-              <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
-                Avoids extrapolating multi-million object budgets from tiny samples.
-              </div>
-            </div>
-            <div>
-              <div style={{ fontSize: 11, color: '#94a3b8' }}>Per-Scanned vs Per-Explained Cost</div>
-              <div style={{ marginTop: 3, fontSize: 12, fontWeight: 600, color: '#e2e8f0' }}>
-                Scanned: $0.000/1k · Explained: {tokenStats.avgCostPer1kExplainedUsd !== null ? `$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)}/1k (est. paid)` : 'n/a'}
-              </div>
-            </div>
-          </div>
-        </section>
+            )}
+          </section>
 
         <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 20, alignItems: 'start' }}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -1101,7 +1164,7 @@ export default function App() {
               </button>
             </div>
 
-            {loading ? (
+            {loading || (!data && !scanError) ? (
               <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15,23,42,0.5)', padding: 48, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
                 <Loader2 size={18} style={{ display: 'inline', marginRight: 8 }} /> Querying Scout, Multi-Region ALeRCE, SIMBAD, Gaia DR3 &amp; SkyBoT...
               </div>
@@ -1110,7 +1173,7 @@ export default function App() {
                 {scanError ? 'No candidates loaded due to API error above.' : 'No candidates match the current filter.'}
               </div>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 820, overflowY: 'auto', paddingRight: 4 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 860, overflowY: 'auto', paddingRight: 4 }}>
                 {candidates.map((item) => {
                   const active = selected?.id === item.id
                   const isCopied = copiedCoordId === item.id
@@ -1235,8 +1298,47 @@ export default function App() {
             />
           </aside>
         </section>
+        </div>
 
-        <ArchivalBacktestPanel observer={observer} onUsageLogged={handleUsageLogged} />
+        {/* ---------------- Benchmark tab ---------------- */}
+        <div style={{ display: view === 'benchmark' ? 'flex' : 'none', flexDirection: 'column', gap: 18 }}>
+          <section style={{ ...panel, padding: '20px 22px' }}>
+            <div className="ss-serif" style={{ fontSize: 28, fontWeight: 600, letterSpacing: '-0.01em' }}>Benchmark</div>
+            <p style={{ margin: '8px 0 0', maxWidth: 820, fontSize: 14, lineHeight: 1.65, color: '#94a3b8' }}>
+              The triage rules are frozen and tested on a development set and a separate holdout. Labels from the ALeRCE classifiers are shown as
+              classifier labels, not ground truth. Small samples come with confidence intervals; read them before reading the percentages.
+            </p>
+          </section>
+          {benchmarkVisited && <ArchivalBacktestPanel observer={observer} onUsageLogged={handleUsageLogged} />}
+        </div>
+
+        {/* ---------------- About tab ---------------- */}
+        {view === 'about' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+            <section style={{ ...panel, padding: '22px 24px' }}>
+              <div className="ss-serif" style={{ fontSize: 28, fontWeight: 600, letterSpacing: '-0.01em' }}>About SkySieve AI</div>
+              <p style={{ margin: '10px 0 0', maxWidth: 860, fontSize: 14.5, lineHeight: 1.7, color: '#cbd5e1' }}>
+                SkySieve AI is an independent research prototype. It triages candidates that NASA JPL Scout and the ZTF survey (through the ALeRCE broker) have already
+                published, and attaches to each one the evidence behind every check: the query, the response and a link to verify it.
+              </p>
+              <div style={{ marginTop: 18, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12 }}>
+                {STAGES.map((s, i) => {
+                  const Icon = s.icon
+                  return (
+                    <div key={s.title} style={{ borderRadius: 14, border: '1px solid #1e293b', background: 'rgba(5, 8, 17, 0.55)', padding: 14 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#7dd3fc', fontSize: 13, fontWeight: 800 }}>
+                        <Icon size={15} />
+                        <span>
+                          {i + 1} · {s.title}
+                        </span>
+                      </div>
+                      <p style={{ margin: '8px 0 0', fontSize: 12.5, lineHeight: 1.6, color: '#94a3b8' }}>{s.text}</p>
+                      <div style={{ marginTop: 8, fontSize: 11, fontWeight: 700, color: s.llm === 'No LLM' ? '#6ee7b7' : '#fcd34d' }}>{s.llm}</div>
+                    </div>
+                  )
+                })}
+              </div>
+            </section>
 
         <section
           style={{
@@ -1266,7 +1368,85 @@ export default function App() {
             </li>
           </ul>
         </section>
+
+            <section style={{ ...panel, padding: '18px 20px' }}>
+              <div style={{ fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#cbd5e1' }}>Data sources</div>
+              <div style={{ marginTop: 10, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                {SOURCES.map((s) => (
+                  <span key={s} style={{ fontSize: 12, fontWeight: 600, padding: '6px 12px', borderRadius: 999, color: '#94a3b8', border: '1px solid rgba(148, 163, 184, 0.22)', background: 'rgba(15, 23, 42, 0.5)' }}>
+                    {s}
+                  </span>
+                ))}
+              </div>
+              <p style={{ margin: '12px 0 0', fontSize: 12, lineHeight: 1.6, color: '#64748b' }}>
+                Not affiliated with or endorsed by NASA, Caltech, ESA, CDS, IMCCE or the ZTF collaboration. Data come from their public services; all names belong to their owners.
+              </p>
+              <a className="ss-link" href={REPO_URL} target="_blank" rel="noreferrer" style={{ marginTop: 10, display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 13 }}>
+                Source code on GitHub <ExternalLink size={12} />
+              </a>
+            </section>
+          </div>
+        )}
       </main>
+
+      <footer style={{ borderTop: '1px solid rgba(148, 163, 184, 0.12)', padding: '16px 16px 28px' }}>
+        <div style={{ maxWidth: 1320, margin: '0 auto', display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 8, fontSize: 12, color: '#64748b' }}>
+          <span>SkySieve AI · independent research prototype · results are triage hints, not confirmed discoveries</span>
+          <a className="ss-link" href={REPO_URL} target="_blank" rel="noreferrer" style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            Source <ExternalLink size={11} />
+          </a>
+        </div>
+      </footer>
     </div>
+  )
+}
+
+/* ---------------------------------------------------------------------------------------------- */
+/* Router: landing page + Observatory (hash based, so the browser back button works)               */
+/* ---------------------------------------------------------------------------------------------- */
+
+export default function App() {
+  const [route, setRoute] = useState<Route>(() => parseRoute(typeof window !== 'undefined' ? window.location.hash : ''))
+  const [entered, setEntered] = useState(route !== 'landing')
+
+  useEffect(() => {
+    const onHash = () => {
+      const next = parseRoute(window.location.hash)
+      setRoute(next)
+      if (next !== 'landing') setEntered(true)
+      window.scrollTo(0, 0)
+    }
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [])
+
+  useEffect(() => {
+    document.title =
+      route === 'landing'
+        ? 'SkySieve AI — Sift the sky'
+        : `SkySieve AI — ${route === 'observatory' ? 'Observatory' : route === 'benchmark' ? 'Benchmark' : 'About & limits'}`
+  }, [route])
+
+  const navigate = useCallback((next: Route) => {
+    const target = ROUTE_HASH[next]
+    if (window.location.hash === target) {
+      window.scrollTo(0, 0)
+      return
+    }
+    window.location.hash = target
+  }, [])
+
+  const enter = useCallback(() => navigate('observatory'), [navigate])
+
+  return (
+    <>
+      <GlobalStyles />
+      {route === 'landing' && <Landing onEnter={enter} />}
+      {entered && (
+        <div style={{ display: route === 'landing' ? 'none' : 'block' }}>
+          <Observatory view={route === 'landing' ? 'observatory' : route} navigate={navigate} />
+        </div>
+      )}
+    </>
   )
 }
