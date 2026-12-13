@@ -1,9 +1,110 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, RefObject } from 'react'
 import { ArrowRight, ChevronDown, Database, ExternalLink, Filter, Info, Orbit, ShieldCheck, Telescope } from 'lucide-react'
-import { CONSTELLATIONS, projectAitoff } from '../lib/aitoff'
 
 const REPO_URL = 'https://github.com/BondJamesOO7/skysieve-ai'
+
+/* ------------------------------------------------------------------ */
+/* Sky projection helpers (also used by the Observatory view)           */
+/* ------------------------------------------------------------------ */
+
+export const CONSTELLATIONS: Array<{ name: string; stars: Array<[number, number]> }> = [
+  { name: 'Orion', stars: [[88.8, 7.4], [81.3, 6.3], [84.0, -1.2], [85.2, -1.9], [86.9, -2.0], [86.9, -9.7], [78.6, -8.2]] },
+  { name: 'Ursa Major', stars: [[165.9, 61.8], [165.5, 56.4], [178.5, 53.7], [183.9, 57.0], [193.5, 55.9], [200.9, 54.9], [206.9, 49.3]] },
+  { name: 'Crux', stars: [[186.6, -63.1], [187.8, -57.1], [183.8, -58.7], [191.9, -59.7]] },
+  { name: 'Scorpius', stars: [[241.4, -19.8], [247.4, -26.4], [252.5, -34.3], [263.4, -37.1], [264.3, -43.0]] },
+  { name: 'Cygnus', stars: [[310.4, 45.3], [305.6, 40.3], [292.7, 27.9], [296.2, 45.1], [311.6, 33.9]] },
+]
+
+export function projectAitoff(
+  ra: number,
+  dec: number,
+  width: number,
+  height: number,
+  centerRa = 180,
+  zoom = 1,
+) {
+  const wrappedDelta = ((((ra - centerRa + 180) % 360) + 360) % 360) - 180
+  const lon = wrappedDelta * (Math.PI / 180)
+  const lat = Math.max(-89.5, Math.min(89.5, dec)) * (Math.PI / 180)
+  const halfLon = lon / 2
+  const denom = Math.sqrt(1 + Math.cos(lat) * Math.cos(halfLon))
+  const normX = (2 * Math.cos(lat) * Math.sin(halfLon)) / denom / 2
+  const normY = Math.sin(lat) / denom
+  const rx = width * 0.455 * zoom
+  const ry = height * 0.43 * zoom
+  return {
+    x: width * 0.5 + normX * rx,
+    y: height * 0.5 - normY * ry,
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Global CSS (hover states, keyframes, responsive helpers)             */
+/* ------------------------------------------------------------------ */
+
+const GLOBAL_CSS = `
+@import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600;9..144,700&display=swap');
+
+html { scroll-behavior: smooth; }
+.ss-serif { font-family: 'Fraunces', 'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, serif; }
+.ss-mono { font-family: ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace; }
+
+.ss-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; cursor: pointer; font-weight: 700;
+  border-radius: 12px; transition: transform .18s ease, box-shadow .18s ease, background .18s ease, border-color .18s ease, color .18s ease; }
+.ss-btn:focus-visible, .ss-tab:focus-visible, .ss-link:focus-visible { outline: 2px solid #7dd3fc; outline-offset: 3px; }
+.ss-btn-primary { background: linear-gradient(180deg, #fcd34d 0%, #f59e0b 100%); color: #1c1203; border: 1px solid rgba(253, 230, 138, .9);
+  box-shadow: 0 0 0 0 rgba(251, 191, 36, .45), 0 10px 30px -10px rgba(245, 158, 11, .65); }
+.ss-btn-primary:hover { transform: translateY(-2px); box-shadow: 0 0 0 6px rgba(251, 191, 36, .14), 0 16px 40px -12px rgba(245, 158, 11, .8); }
+.ss-btn-primary:active { transform: translateY(0); }
+.ss-btn-ghost { background: rgba(15, 23, 42, .55); color: #e2e8f0; border: 1px solid rgba(148, 163, 184, .35); backdrop-filter: blur(6px); }
+.ss-btn-ghost:hover { border-color: rgba(125, 211, 252, .7); color: #fff; background: rgba(14, 165, 233, .12); transform: translateY(-1px); }
+
+.ss-tab { cursor: pointer; border: 1px solid transparent; background: transparent; color: #94a3b8; font-weight: 700; font-size: 12px;
+  padding: 8px 14px; border-radius: 10px; transition: color .15s ease, background .15s ease, border-color .15s ease; white-space: nowrap; }
+.ss-tab:hover { color: #e2e8f0; background: rgba(148, 163, 184, .1); }
+.ss-tab[aria-current='page'] { color: #fff; background: rgba(56, 189, 248, .14); border-color: rgba(56, 189, 248, .4); }
+
+.ss-link { color: #94a3b8; text-decoration: none; font-size: 13px; font-weight: 600; transition: color .15s ease; cursor: pointer; background: none; border: none; padding: 0; }
+.ss-link:hover { color: #fff; }
+
+.ss-card { transition: transform .22s ease, border-color .22s ease, background .22s ease; }
+.ss-card:hover { transform: translateY(-3px); border-color: rgba(251, 191, 36, .45) !important; background: rgba(15, 23, 42, .8) !important; }
+
+.ss-kbd { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; padding: 2px 7px; border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, .4); border-bottom-width: 2px; color: #cbd5e1; background: rgba(15, 23, 42, .6); }
+
+@keyframes ssFadeUp { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes ssFadeIn { from { opacity: 0; } to { opacity: 1; } }
+@keyframes ssBob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(6px); } }
+@keyframes ssSpin { to { transform: rotate(360deg); } }
+.ss-fade-up { opacity: 0; animation: ssFadeUp .9s cubic-bezier(.2, .7, .2, 1) forwards; }
+.ss-fade-in { opacity: 0; animation: ssFadeIn 1.4s ease forwards; }
+.ss-bob { animation: ssBob 2.4s ease-in-out infinite; }
+.ss-spin { animation: ssSpin 1s linear infinite; }
+
+.ss-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.ss-tabs { display: flex; gap: 4px; }
+@media (max-width: 760px) {
+  .ss-tabs { order: 3; width: 100%; overflow-x: auto; }
+}
+@media (max-width: 720px) {
+  .ss-hide-sm { display: none !important; }
+}
+@media (max-width: 560px) {
+  .ss-sky-zoom { top: auto !important; bottom: 30px !important; right: 10px !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .ss-fade-up, .ss-fade-in { animation: none; opacity: 1; }
+  .ss-bob, .ss-spin { animation: none; }
+  .ss-btn, .ss-card, .ss-tab { transition: none; }
+}
+`
+
+export function GlobalStyles() {
+  return <style>{GLOBAL_CSS}</style>
+}
 
 function usePrefersReducedMotion() {
   const [reduced, setReduced] = useState(false)
