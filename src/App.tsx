@@ -618,6 +618,134 @@ function LightCurveChart({ candidate }: { candidate: SkyCandidate }) {
   )
 }
 
+/**
+ * Slow automatic scrolling of a scrollable element (ping-pong). It pauses while the pointer or keyboard focus is on the
+ * element, while the page is hidden or the element is off screen, and it calls `onUserControl` (so the caller can switch it
+ * off) as soon as the user scrolls, touches or clicks it. `getNode` is polled twice a second, so the target may appear
+ * later or be replaced. It never selects anything, so it does not trigger extra requests.
+ */
+function useAutoScroll(enabled: boolean, getNode: () => HTMLElement | null, onUserControl: () => void) {
+  const getNodeRef = useRef(getNode)
+  getNodeRef.current = getNode
+  const userControlRef = useRef(onUserControl)
+  userControlRef.current = onUserControl
+
+  useEffect(() => {
+    if (!enabled) return
+    const SPEED_PX_PER_SEC = 24
+    let raf = 0
+    let last = 0
+    let lookupAt = 0
+    let pos = 0
+    let dir = 1
+    let holdUntil = 0
+    let paused = false
+    let inView = true
+    let node: HTMLElement | null = null
+    let io: IntersectionObserver | null = null
+    let detachListeners: (() => void) | null = null
+
+    const detach = () => {
+      detachListeners?.()
+      detachListeners = null
+      io?.disconnect()
+      io = null
+      node = null
+      paused = false
+    }
+
+    const attach = (el: HTMLElement) => {
+      node = el
+      pos = el.scrollTop
+      paused = false
+      inView = true
+      const onEnter = () => {
+        paused = true
+      }
+      const onLeave = () => {
+        paused = false
+      }
+      const onUser = () => userControlRef.current()
+      el.addEventListener('mouseenter', onEnter)
+      el.addEventListener('mouseleave', onLeave)
+      el.addEventListener('focusin', onEnter)
+      el.addEventListener('focusout', onLeave)
+      el.addEventListener('wheel', onUser, { passive: true })
+      el.addEventListener('touchstart', onUser, { passive: true })
+      el.addEventListener('pointerdown', onUser)
+      detachListeners = () => {
+        el.removeEventListener('mouseenter', onEnter)
+        el.removeEventListener('mouseleave', onLeave)
+        el.removeEventListener('focusin', onEnter)
+        el.removeEventListener('focusout', onLeave)
+        el.removeEventListener('wheel', onUser)
+        el.removeEventListener('touchstart', onUser)
+        el.removeEventListener('pointerdown', onUser)
+      }
+      if (typeof IntersectionObserver !== 'undefined') {
+        io = new IntersectionObserver(
+          (entries) => {
+            inView = entries.some((e) => e.isIntersecting)
+          },
+          { threshold: 0.05 },
+        )
+        io.observe(el)
+      }
+    }
+
+    const tick = (now: number) => {
+      raf = requestAnimationFrame(tick)
+      if (now - lookupAt > 500 || (node && !node.isConnected)) {
+        lookupAt = now
+        const found = getNodeRef.current()
+        if (found !== node) {
+          detach()
+          if (found) attach(found)
+        }
+      }
+      if (!node) return
+      const dt = last ? Math.min(0.05, (now - last) / 1000) : 0
+      last = now
+      const max = node.scrollHeight - node.clientHeight
+      if (max <= 4 || paused || document.hidden || !inView || node.offsetParent === null || now < holdUntil) return
+      if (Math.abs(node.scrollTop - pos) > 3) pos = node.scrollTop
+      pos += SPEED_PX_PER_SEC * dt * dir
+      if (pos >= max) {
+        pos = max
+        dir = -1
+        holdUntil = now + 2500
+      } else if (pos <= 0) {
+        pos = 0
+        dir = 1
+        holdUntil = now + 2500
+      }
+      node.scrollTop = pos
+    }
+    raf = requestAnimationFrame(tick)
+    return () => {
+      cancelAnimationFrame(raf)
+      detach()
+    }
+  }, [enabled])
+}
+
+/** The benchmark panel keeps its results table in a scrollable box; find the one with the most hidden content. */
+function findBenchmarkScroller(root: HTMLElement | null): HTMLElement | null {
+  if (!root) return null
+  let best: HTMLElement | null = null
+  let bestRoom = 0
+  root.querySelectorAll<HTMLElement>('div').forEach((el) => {
+    const room = el.scrollHeight - el.clientHeight
+    if (room <= 4 || el.clientHeight < 120 || room <= bestRoom) return
+    const overflowY = getComputedStyle(el).overflowY
+    if (overflowY === 'auto' || overflowY === 'scroll') {
+      best = el
+      bestRoom = room
+    }
+  })
+  return best
+}
+
 function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => void }) {
   const [data, setData] = useState<ScanResponse | null>(null)
   const [scanError, setScanError] = useState<string | null>(null)
@@ -645,10 +773,11 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
   const audioCtxRef = useRef<AudioContext | null>(null)
   const swarmAsideRef = useRef<HTMLElement | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
-  const autoPausedRef = useRef(false)
-  const [autoScroll, setAutoScroll] = useState(
-    () => typeof window === 'undefined' || !window.matchMedia || !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
-  )
+  const benchRef = useRef<HTMLDivElement | null>(null)
+  const motionAllowed = () =>
+    typeof window === 'undefined' || !window.matchMedia || !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  const [autoScroll, setAutoScroll] = useState(motionAllowed)
+  const [benchAutoScroll, setBenchAutoScroll] = useState(motionAllowed)
 
   const requestBrowserLocation = () => {
     if (!('geolocation' in navigator)) {
@@ -823,59 +952,13 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
 
   const crossMatchAllUnavailable =
     data !== null && data.batchStats.crossMatchRanCount === 0 && data.batchStats.crossMatchUnavailableCount > 0
-  // Slow automatic scrolling of the detections list. It pauses while the pointer or keyboard focus is on the
-  // list or the list is off screen, and it stops for good as soon as the user scrolls or clicks (the button resumes it).
-  // It never changes the selected candidate, so it does not trigger extra LLM calls.
-  useEffect(() => {
-    if (!autoScroll || view !== 'observatory') return
-    let raf = 0
-    let last = 0
-    let pos = 0
-    let dir = 1
-    let holdUntil = 0
-    let inView = true
-    let observed: HTMLDivElement | null = null
-    let io: IntersectionObserver | null = null
-    const SPEED_PX_PER_SEC = 24
-
-    const tick = (now: number) => {
-      raf = requestAnimationFrame(tick)
-      const node = listRef.current
-      if (!node) return
-      if (node !== observed) {
-        io?.disconnect()
-        observed = node
-        pos = node.scrollTop
-        if (typeof IntersectionObserver !== 'undefined') {
-          io = new IntersectionObserver((entries) => {
-            inView = entries.some((e) => e.isIntersecting)
-          }, { threshold: 0.05 })
-          io.observe(node)
-        }
-      }
-      const dt = last ? Math.min(0.05, (now - last) / 1000) : 0
-      last = now
-      const max = node.scrollHeight - node.clientHeight
-      if (max <= 4 || autoPausedRef.current || document.hidden || !inView || node.offsetParent === null || now < holdUntil) return
-      if (Math.abs(node.scrollTop - pos) > 3) pos = node.scrollTop
-      pos += SPEED_PX_PER_SEC * dt * dir
-      if (pos >= max) {
-        pos = max
-        dir = -1
-        holdUntil = now + 2500
-      } else if (pos <= 0) {
-        pos = 0
-        dir = 1
-        holdUntil = now + 2500
-      }
-      node.scrollTop = pos
-    }
-    raf = requestAnimationFrame(tick)
-    return () => {
-      cancelAnimationFrame(raf)
-      io?.disconnect()
-    }
-  }, [autoScroll, view, candidates.length])
+  // Automatic scrolling of the detections list and of the benchmark table (see useAutoScroll above).
+  useAutoScroll(autoScroll && view === 'observatory', () => listRef.current, () => setAutoScroll(false))
+  useAutoScroll(
+    benchAutoScroll && view === 'benchmark',
+    () => findBenchmarkScroller(benchRef.current),
+    () => setBenchAutoScroll(false),
+  )
 
   const modeLabel = (m: 'all' | 'nasa' | 'ztf') => (m === 'all' ? 'All streams' : m === 'nasa' ? 'NASA JPL Scout' : 'ZTF / ALeRCE')
   const panel = {
@@ -1258,21 +1341,6 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
               <div
                 ref={listRef}
                 data-ss="candidate-list"
-                onMouseEnter={() => {
-                  autoPausedRef.current = true
-                }}
-                onMouseLeave={() => {
-                  autoPausedRef.current = false
-                }}
-                onFocusCapture={() => {
-                  autoPausedRef.current = true
-                }}
-                onBlurCapture={() => {
-                  autoPausedRef.current = false
-                }}
-                onWheel={() => setAutoScroll(false)}
-                onTouchStart={() => setAutoScroll(false)}
-                onPointerDown={() => setAutoScroll(false)}
                 style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 860, overflowY: 'auto', paddingRight: 4 }}
               >
                 {candidates.map((item) => {
@@ -1404,13 +1472,40 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
         {/* ---------------- Benchmark tab ---------------- */}
         <div style={{ display: view === 'benchmark' ? 'flex' : 'none', flexDirection: 'column', gap: 18 }}>
           <section style={{ ...panel, padding: '20px 22px' }}>
-            <div className="ss-serif" style={{ fontSize: 28, fontWeight: 600, letterSpacing: '-0.01em' }}>Benchmark</div>
-            <p style={{ margin: '8px 0 0', maxWidth: 820, fontSize: 14, lineHeight: 1.65, color: '#94a3b8' }}>
-              The triage rules are frozen and tested on a development set and a separate holdout. Labels from the ALeRCE classifiers are shown as
-              classifier labels, not ground truth. Small samples come with confidence intervals; read them before reading the percentages.
-            </p>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
+              <div style={{ flex: '1 1 480px' }}>
+                <div className="ss-serif" style={{ fontSize: 28, fontWeight: 600, letterSpacing: '-0.01em' }}>Benchmark</div>
+                <p style={{ margin: '8px 0 0', maxWidth: 820, fontSize: 14, lineHeight: 1.65, color: '#94a3b8' }}>
+                  The triage rules are frozen and tested on a development set and a separate holdout. Labels from the ALeRCE classifiers are shown as
+                  classifier labels, not ground truth. Small samples come with confidence intervals; read them before reading the percentages.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-pressed={benchAutoScroll}
+                title={benchAutoScroll ? 'Pause the automatic scrolling of the results table' : 'Scroll the results table automatically (pauses while you hover it)'}
+                onClick={() => setBenchAutoScroll((v) => !v)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '6px 12px',
+                  borderRadius: 8,
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  background: benchAutoScroll ? 'rgba(56, 189, 248, 0.18)' : '#1e293b',
+                  color: benchAutoScroll ? '#7dd3fc' : '#94a3b8',
+                  border: '1px solid rgba(148, 163, 184, 0.25)',
+                }}
+              >
+                {benchAutoScroll ? <Pause size={13} /> : <Play size={13} />} <span>Auto-scroll table</span>
+              </button>
+            </div>
           </section>
-          {benchmarkVisited && <ArchivalBacktestPanel observer={observer} onUsageLogged={handleUsageLogged} />}
+          <div ref={benchRef} data-ss="benchmark-wrap">
+            {benchmarkVisited && <ArchivalBacktestPanel observer={observer} onUsageLogged={handleUsageLogged} />}
+          </div>
         </div>
 
         {/* ---------------- About tab ---------------- */}
