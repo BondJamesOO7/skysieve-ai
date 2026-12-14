@@ -240,10 +240,10 @@ export async function runSingleCrossMatch(ra: number, dec: number, epochIso: str
 
 export async function runBatchCrossMatch(
   coords: Array<{ id: string; ra: number; dec: number; epochIso: string }>,
-  options: { maxBudgetMs?: number; concurrency?: number; spacingMs?: number; timeoutMs?: number; gaiaTimeoutMs?: number; skipGaia?: boolean } = {},
+  options: { maxBudgetMs?: number; concurrency?: number; spacingMs?: number; timeoutMs?: number; gaiaTimeoutMs?: number; skybotTimeoutMs?: number; skipGaia?: boolean } = {},
 ): Promise<Map<string, CrossMatchBundle>> {
   const maxBudgetMs = options.maxBudgetMs ?? 8000; const concurrency = options.concurrency ?? 2; const spacingMs = options.spacingMs ?? 80
-  const timeoutMs = options.timeoutMs ?? DEFAULT_BATCH_TIMEOUT_MS; const gaiaTimeoutMs = options.gaiaTimeoutMs ?? timeoutMs; const skipGaia = Boolean(options.skipGaia)
+  const timeoutMs = options.timeoutMs ?? DEFAULT_BATCH_TIMEOUT_MS; const gaiaTimeoutMs = options.gaiaTimeoutMs ?? timeoutMs; const skybotTimeoutMs = options.skybotTimeoutMs ?? timeoutMs; const skipGaia = Boolean(options.skipGaia)
   const startTime = Date.now(); const results = new Map<string, CrossMatchBundle>(); let simbadRl = false; let index = 0
 
   async function worker() {
@@ -256,7 +256,7 @@ export async function runBatchCrossMatch(
       const sUrls = buildSimbadUrls(item.ra, item.dec); const gUrls = buildGaiaUrls(item.ra, item.dec, 1)
       const [simbad, skybot, gaiaDirect] = await Promise.all([
         simbadRl ? Promise.resolve<CatalogQueryResult<SimbadMatch>>({ catalog: 'SIMBAD', status: 'not_run', reason: 'skipped_after_rate_limit', radiusArcsec: STAR_RADIUS_ARCSEC, queryUrl: sUrls.idiaTapUrl, browserUrl: sUrls.harvardWebUrl, queriedAtUtc: null, matchCount: 0, matches: [], rawSummary: 'Not run (rate limit)', attempts: [] }) : querySimbad(item.ra, item.dec, timeoutMs),
-        querySkybot(item.ra, item.dec, item.epochIso, timeoutMs, skipGaia ? 1 : 0),
+        querySkybot(item.ra, item.dec, item.epochIso, skybotTimeoutMs, skipGaia ? 1 : 0),
         skipGaia ? Promise.resolve<CatalogQueryResult<GaiaMatch> | null>(null) : queryGaiaOnly(item.ra, item.dec, gaiaTimeoutMs, []),
       ])
       if (simbad.reason?.startsWith('rate_limited')) simbadRl = true
