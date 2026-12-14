@@ -17,6 +17,7 @@ const SWEEP_TOTAL_MS = 55000
 const CROSSMATCH_ITEM_WORST_CASE_MS = 16000
 const CROSSMATCH_TIMEOUT_MS = 6000
 const CROSSMATCH_GAIA_TIMEOUT_MS = 15000
+const CROSSMATCH_SKYBOT_TIMEOUT_MS = 10000
 const CROSSMATCH_TOP_N = 10
 
 const DETAIL_CACHE_TTL_MS = 10 * 60 * 1000
@@ -531,7 +532,7 @@ export default async function handler(req: any, res: any) {
       topZtf.length > 0
         ? await runBatchCrossMatch(
             topZtf.map(({ c }) => ({ id: c.id, ra: c.ra, dec: c.dec, epochIso: toEpochIso(c.lastSeenUtc) })),
-            { maxBudgetMs: batchBudgetMs, concurrency: 3, spacingMs: 60, timeoutMs: CROSSMATCH_TIMEOUT_MS, gaiaTimeoutMs: CROSSMATCH_GAIA_TIMEOUT_MS },
+            { maxBudgetMs: batchBudgetMs, concurrency: 3, spacingMs: 60, timeoutMs: CROSSMATCH_TIMEOUT_MS, gaiaTimeoutMs: CROSSMATCH_GAIA_TIMEOUT_MS, skybotTimeoutMs: CROSSMATCH_SKYBOT_TIMEOUT_MS },
           )
         : new Map<string, CrossMatchBundle>()
 
