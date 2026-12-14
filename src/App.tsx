@@ -14,6 +14,8 @@ import {
   Info,
   Loader2,
   Orbit,
+  Pause,
+  Play,
   Radar,
   RefreshCw,
   RotateCcw,
@@ -642,6 +644,11 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
   const explainedObjectIdsRef = useRef<Set<string>>(new Set())
   const audioCtxRef = useRef<AudioContext | null>(null)
   const swarmAsideRef = useRef<HTMLElement | null>(null)
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const autoPausedRef = useRef(false)
+  const [autoScroll, setAutoScroll] = useState(
+    () => typeof window === 'undefined' || !window.matchMedia || !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+  )
 
   const requestBrowserLocation = () => {
     if (!('geolocation' in navigator)) {
@@ -816,6 +823,60 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
 
   const crossMatchAllUnavailable =
     data !== null && data.batchStats.crossMatchRanCount === 0 && data.batchStats.crossMatchUnavailableCount > 0
+  // Slow automatic scrolling of the detections list. It pauses while the pointer or keyboard focus is on the
+  // list or the list is off screen, and it stops for good as soon as the user scrolls or clicks (the button resumes it).
+  // It never changes the selected candidate, so it does not trigger extra LLM calls.
+  useEffect(() => {
+    if (!autoScroll || view !== 'observatory') return
+    let raf = 0
+    let last = 0
+    let pos = 0
+    let dir = 1
+    let holdUntil = 0
+    let inView = true
+    let observed: HTMLDivElement | null = null
+    let io: IntersectionObserver | null = null
+    const SPEED_PX_PER_SEC = 24
+
+    const tick = (now: number) => {
+      raf = requestAnimationFrame(tick)
+      const node = listRef.current
+      if (!node) return
+      if (node !== observed) {
+        io?.disconnect()
+        observed = node
+        pos = node.scrollTop
+        if (typeof IntersectionObserver !== 'undefined') {
+          io = new IntersectionObserver((entries) => {
+            inView = entries.some((e) => e.isIntersecting)
+          }, { threshold: 0.05 })
+          io.observe(node)
+        }
+      }
+      const dt = last ? Math.min(0.05, (now - last) / 1000) : 0
+      last = now
+      const max = node.scrollHeight - node.clientHeight
+      if (max <= 4 || autoPausedRef.current || document.hidden || !inView || node.offsetParent === null || now < holdUntil) return
+      if (Math.abs(node.scrollTop - pos) > 3) pos = node.scrollTop
+      pos += SPEED_PX_PER_SEC * dt * dir
+      if (pos >= max) {
+        pos = max
+        dir = -1
+        holdUntil = now + 2500
+      } else if (pos <= 0) {
+        pos = 0
+        dir = 1
+        holdUntil = now + 2500
+      }
+      node.scrollTop = pos
+    }
+    raf = requestAnimationFrame(tick)
+    return () => {
+      cancelAnimationFrame(raf)
+      io?.disconnect()
+    }
+  }, [autoScroll, view, candidates.length])
+
   const modeLabel = (m: 'all' | 'nasa' | 'ztf') => (m === 'all' ? 'All streams' : m === 'nasa' ? 'NASA JPL Scout' : 'ZTF / ALeRCE')
   const panel = {
     borderRadius: 18,
@@ -1141,6 +1202,28 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#cbd5e1' }}>
                 <Radar size={15} color="#38bdf8" /> <span>Triaged Detections ({candidates.length})</span>
               </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              <button
+                type="button"
+                aria-pressed={autoScroll}
+                title={autoScroll ? 'Pause the automatic scrolling of the list' : 'Scroll the list automatically (pauses while you hover it)'}
+                onClick={() => setAutoScroll((v) => !v)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '5px 10px',
+                  borderRadius: 8,
+                  fontSize: 11,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  background: autoScroll ? 'rgba(56, 189, 248, 0.18)' : '#1e293b',
+                  color: autoScroll ? '#7dd3fc' : '#94a3b8',
+                  border: '1px solid rgba(148, 163, 184, 0.25)',
+                }}
+              >
+                {autoScroll ? <Pause size={12} /> : <Play size={12} />} <span>Auto-scroll</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setOnlyNoCatalogMatch((v) => !v)}
@@ -1160,6 +1243,7 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
               >
                 <Filter size={12} /> <span>ZTF 0 Catalog/SSO Matches Only</span>
               </button>
+              </div>
             </div>
 
             {loading || (!data && !scanError) ? (
@@ -1171,7 +1255,26 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
                 {scanError ? 'No candidates loaded due to API error above.' : 'No candidates match the current filter.'}
               </div>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 860, overflowY: 'auto', paddingRight: 4 }}>
+              <div
+                ref={listRef}
+                data-ss="candidate-list"
+                onMouseEnter={() => {
+                  autoPausedRef.current = true
+                }}
+                onMouseLeave={() => {
+                  autoPausedRef.current = false
+                }}
+                onFocusCapture={() => {
+                  autoPausedRef.current = true
+                }}
+                onBlurCapture={() => {
+                  autoPausedRef.current = false
+                }}
+                onWheel={() => setAutoScroll(false)}
+                onTouchStart={() => setAutoScroll(false)}
+                onPointerDown={() => setAutoScroll(false)}
+                style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 860, overflowY: 'auto', paddingRight: 4 }}
+              >
                 {candidates.map((item) => {
                   const active = selected?.id === item.id
                   const isCopied = copiedCoordId === item.id
