@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, RefObject } from 'react'
+import { LanguageSelect, useI18n } from '../i18n'
 import { ArrowRight, ChevronDown, Database, ExternalLink, Filter, Info, Orbit, ShieldCheck, Telescope } from 'lucide-react'
 
 const REPO_URL = 'https://github.com/BondJamesOO7/skysieve-ai'
@@ -82,6 +83,7 @@ html { scroll-behavior: smooth; }
 .ss-fade-in { opacity: 0; animation: ssFadeIn 1.4s ease forwards; }
 .ss-bob { animation: ssBob 2.4s ease-in-out infinite; }
 .ss-spin { animation: ssSpin 1s linear infinite; }
+[dir='rtl'] .ss-flip { transform: scaleX(-1); }
 
 .ss-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
 .ss-tabs { display: flex; gap: 4px; }
@@ -220,6 +222,7 @@ type HeroStar = { ra: number; dec: number; r: number; a: number; phase: number; 
 type HeroSource = { ra: number; dec: number; kind: 'high' | 'scout' | 'ztf' }
 
 function HeroSky({ reduced }: { reduced: boolean }) {
+  const { t } = useI18n()
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
 
   const stars = useMemo<HeroStar[]>(() => {
@@ -451,7 +454,7 @@ function HeroSky({ reduced }: { reduced: boolean }) {
     <canvas
       ref={canvasRef}
       role="img"
-      aria-label="Animated all-sky map in Aitoff projection with an illustrative sweep line"
+      aria-label={t('Animated all-sky map in Aitoff projection with an illustrative sweep line')}
       style={{ width: '100%', height: '100%', display: 'block' }}
     />
   )
@@ -482,6 +485,7 @@ type Particle = {
 }
 
 function SieveCanvas({ reduced }: { reduced: boolean }) {
+  const { t } = useI18n()
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const sim = useRef({
     parts: [] as Particle[],
@@ -571,7 +575,7 @@ function SieveCanvas({ reduced }: { reduced: boolean }) {
       ctx.font = '600 11px ui-sans-serif, system-ui, sans-serif'
       ctx.fillStyle = 'rgba(253, 230, 138, 0.95)'
       ctx.textAlign = 'left'
-      ctx.fillText('SURVIVORS · candidates for human follow-up', Math.max(12, padL - 20), trayY + 24)
+      ctx.fillText(t('SURVIVORS · candidates for human follow-up'), Math.max(12, padL - 20), trayY + 24)
 
       // meshes
       MESHES.forEach((m, i) => {
@@ -606,7 +610,7 @@ function SieveCanvas({ reduced }: { reduced: boolean }) {
           ctx.textAlign = 'right'
           ctx.font = '11px ui-sans-serif, system-ui, sans-serif'
           ctx.fillStyle = 'rgba(148, 163, 184, 0.9)'
-          ctx.fillText(m.note, w - 14, y - 8)
+          ctx.fillText(t(m.note), w - 14, y - 8)
           ctx.textAlign = 'left'
         }
       })
@@ -649,7 +653,7 @@ function SieveCanvas({ reduced }: { reduced: boolean }) {
     <canvas
       ref={canvasRef}
       role="img"
-      aria-label="Illustration: points of light fall through five meshes; most are filtered out and a few survive"
+      aria-label={t('Illustration: points of light fall through five meshes; most are filtered out and a few survive')}
       style={{ width: '100%', height: '100%', display: 'block' }}
     />
   )
@@ -720,6 +724,7 @@ const wrap: CSSProperties = { maxWidth: 1180, margin: '0 auto', padding: '0 20px
 
 export function Landing({ onEnter }: { onEnter: () => void }) {
   const reduced = usePrefersReducedMotion()
+  const { t } = useI18n()
   const [showFloating, setShowFloating] = useState(false)
 
   useEffect(() => {
@@ -778,13 +783,14 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
           </span>
         </div>
         <nav style={{ display: 'flex', alignItems: 'center', gap: 22 }}>
-          <button type="button" className="ss-link ss-hide-sm" onClick={() => goTo('how')}>How it works</button>
-          <button type="button" className="ss-link ss-hide-sm" onClick={() => goTo('limits')}>Limits</button>
+          <button type="button" className="ss-link ss-hide-sm" onClick={() => goTo('how')}>{t('How it works')}</button>
+          <button type="button" className="ss-link ss-hide-sm" onClick={() => goTo('limits')}>{t('Limits')}</button>
           <a className="ss-link ss-hide-sm" href={REPO_URL} target="_blank" rel="noreferrer" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-            Source <ExternalLink size={12} />
+            {t('Source')} <ExternalLink size={12} />
           </a>
+          <LanguageSelect />
           <button type="button" className="ss-btn ss-btn-ghost" onClick={onEnter} style={{ padding: '8px 16px', fontSize: 13 }}>
-            Enter
+            {t('Enter')}
           </button>
         </nav>
       </div>
@@ -808,7 +814,7 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
           }}
         >
           <span style={{ width: 7, height: 7, borderRadius: 99, background: '#34d399', boxShadow: '0 0 10px #34d399' }} />
-          Research prototype · live public data
+          {t('Research prototype · live public data')}
         </div>
 
         <h1
@@ -823,7 +829,7 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
             wordSpacing: '0.12em',
           }}
         >
-          Sift the{' '}
+          {t('Sift the')}{' '}
           <span
             style={{
               background: 'linear-gradient(100deg, #fde68a 0%, #fbbf24 38%, #7dd3fc 100%)',
@@ -832,7 +838,7 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
               color: 'transparent',
             }}
           >
-            sky.
+            {t('sky.')}
           </span>
         </h1>
 
@@ -847,20 +853,19 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
             color: '#cbd5e1',
           }}
         >
-          SkySieve AI triages live public alerts from NASA JPL Scout and the ZTF survey through five transparent stages,
-          and shows the query behind every claim.
+          {t('SkySieve AI triages live public alerts from NASA JPL Scout and the ZTF survey through five transparent stages, and shows the query behind every claim.')}
         </p>
 
         <div className="ss-fade-up" style={{ ...delay(0.28), marginTop: 30, display: 'flex', flexWrap: 'wrap', justifyContent: 'center', alignItems: 'center', gap: 14 }}>
           <button type="button" className="ss-btn ss-btn-primary" onClick={onEnter} style={{ padding: '15px 30px', fontSize: 17 }}>
-            Enter the observatory <ArrowRight size={19} />
+            {t('Enter the observatory')} <ArrowRight size={19} className="ss-flip" />
           </button>
           <button type="button" className="ss-btn ss-btn-ghost" onClick={() => goTo('how')} style={{ padding: '15px 24px', fontSize: 15 }}>
-            How it works <ChevronDown size={17} />
+            {t('How it works')} <ChevronDown size={17} />
           </button>
         </div>
         <div className="ss-fade-in ss-hide-sm" style={{ ...delay(0.9), marginTop: 14, fontSize: 12, color: '#94a3b8' }}>
-          or press <span className="ss-kbd">Enter ↵</span>
+          {t('or press')} <span className="ss-kbd">Enter ↵</span>
         </div>
       </header>
 
@@ -869,7 +874,7 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
           <HeroSky reduced={reduced} />
         </div>
         <div style={{ marginTop: 10, textAlign: 'center', fontSize: 12, color: '#64748b' }}>
-          Illustrative all-sky preview in Aitoff projection · the live view in the observatory uses real alerts
+          {t('Illustrative all-sky preview in Aitoff projection · the live view in the observatory uses real alerts')}
         </div>
         <div className="ss-bob" style={{ display: 'flex', justifyContent: 'center', marginTop: 14, color: '#475569' }}>
           <ChevronDown size={22} />
@@ -879,12 +884,12 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
       {/* the sieve */}
       <section id="how" style={{ ...wrap, paddingTop: 'clamp(56px, 9vw, 110px)' }}>
         <div style={{ textAlign: 'center', maxWidth: 760, margin: '0 auto' }}>
-          <div style={{ fontSize: 12, fontWeight: 800, letterSpacing: '0.14em', color: '#fbbf24' }}>HOW IT WORKS</div>
+          <div style={{ fontSize: 12, fontWeight: 800, letterSpacing: '0.14em', color: '#fbbf24' }}>{t('HOW IT WORKS')}</div>
           <h2 className="ss-serif" style={{ margin: '10px 0 0', fontSize: 'clamp(32px, 5vw, 52px)', lineHeight: 1.08, letterSpacing: '-0.02em' }}>
-            A sieve with five meshes
+            {t('A sieve with five meshes')}
           </h2>
           <p style={{ margin: '16px 0 0', fontSize: 17, lineHeight: 1.6, color: '#94a3b8' }}>
-            Public alerts fall in from the top. Deterministic code and explicit rules decide what survives each mesh, and what reaches the bottom is a short list worth a human&apos;s attention.
+            {t("Public alerts fall in from the top. Deterministic code and explicit rules decide what survives each mesh, and what reaches the bottom is a short list worth a human's attention.")}
           </p>
         </div>
         <div
@@ -900,7 +905,7 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
           <SieveCanvas reduced={reduced} />
         </div>
         <div style={{ marginTop: 10, textAlign: 'center', fontSize: 12, color: '#64748b' }}>
-          Illustrative animation, not live data. Rejected points turn coral; survivors turn amber.
+          {t('Illustrative animation, not live data. Rejected points turn coral; survivors turn amber.')}
         </div>
       </section>
 
@@ -942,7 +947,7 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
                   <span className="ss-mono" style={{ fontSize: 12, color: '#64748b' }}>0{i + 1}</span>
                 </div>
                 <div className="ss-serif" style={{ fontSize: 22, fontWeight: 600 }}>{s.title}</div>
-                <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.6, color: '#94a3b8', flex: 1 }}>{s.text}</p>
+                <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.6, color: '#94a3b8', flex: 1 }}>{t(s.text)}</p>
                 <div
                   style={{
                     alignSelf: 'flex-start',
@@ -955,7 +960,7 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
                     border: s.llm === 'No LLM' ? '1px solid rgba(16, 185, 129, 0.3)' : '1px solid rgba(245, 158, 11, 0.32)',
                   }}
                 >
-                  {s.llm}
+                  {t(s.llm)}
                 </div>
               </div>
             )
@@ -966,17 +971,17 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
       {/* honest by design */}
       <section style={{ ...wrap, paddingTop: 'clamp(56px, 9vw, 110px)' }}>
         <div style={{ textAlign: 'center', maxWidth: 760, margin: '0 auto' }}>
-          <div style={{ fontSize: 12, fontWeight: 800, letterSpacing: '0.14em', color: '#fbbf24' }}>PRINCIPLES</div>
+          <div style={{ fontSize: 12, fontWeight: 800, letterSpacing: '0.14em', color: '#fbbf24' }}>{t('PRINCIPLES')}</div>
           <h2 className="ss-serif" style={{ margin: '10px 0 0', fontSize: 'clamp(32px, 5vw, 52px)', lineHeight: 1.08, letterSpacing: '-0.02em' }}>
-            Honest by design
+            {t('Honest by design')}
           </h2>
         </div>
         <div style={{ marginTop: 34, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 16 }}>
           {PILLARS.map((p) => (
             <div key={p.title} style={{ borderRadius: 18, border: '1px solid rgba(148, 163, 184, 0.16)', background: 'rgba(15, 23, 42, 0.45)', padding: 22 }}>
               <ShieldCheck size={22} color="#34d399" />
-              <div className="ss-serif" style={{ marginTop: 12, fontSize: 20, fontWeight: 600 }}>{p.title}</div>
-              <p style={{ margin: '8px 0 0', fontSize: 14, lineHeight: 1.6, color: '#94a3b8' }}>{p.text}</p>
+              <div className="ss-serif" style={{ marginTop: 12, fontSize: 20, fontWeight: 600 }}>{t(p.title)}</div>
+              <p style={{ margin: '8px 0 0', fontSize: 14, lineHeight: 1.6, color: '#94a3b8' }}>{t(p.text)}</p>
             </div>
           ))}
         </div>
@@ -986,19 +991,19 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
       <section id="limits" style={{ ...wrap, paddingTop: 'clamp(56px, 9vw, 110px)' }}>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 16 }}>
           <div style={{ borderRadius: 20, border: '1px solid rgba(52, 211, 153, 0.25)', background: 'rgba(16, 185, 129, 0.05)', padding: 26 }}>
-            <div className="ss-serif" style={{ fontSize: 24, fontWeight: 600, color: '#6ee7b7' }}>What it is</div>
+            <div className="ss-serif" style={{ fontSize: 24, fontWeight: 600, color: '#6ee7b7' }}>{t('What it is')}</div>
             <ul style={{ margin: '14px 0 0', paddingLeft: 20, fontSize: 15, lineHeight: 1.75, color: '#cbd5e1' }}>
-              <li>A triage and verification aid for candidates already published by JPL Scout and ZTF / ALeRCE.</li>
-              <li>A transparent test bed for AI-assisted sky surveys, with a public benchmark.</li>
-              <li>Open source, so every rule and query can be inspected.</li>
+              <li>{t('A triage and verification aid for candidates already published by JPL Scout and ZTF / ALeRCE.')}</li>
+              <li>{t('A transparent test bed for AI-assisted sky surveys, with a public benchmark.')}</li>
+              <li>{t('Open source, so every rule and query can be inspected.')}</li>
             </ul>
           </div>
           <div style={{ borderRadius: 20, border: '1px solid rgba(251, 113, 133, 0.25)', background: 'rgba(244, 63, 94, 0.05)', padding: 26 }}>
-            <div className="ss-serif" style={{ fontSize: 24, fontWeight: 600, color: '#fda4af' }}>What it is not</div>
+            <div className="ss-serif" style={{ fontSize: 24, fontWeight: 600, color: '#fda4af' }}>{t('What it is not')}</div>
             <ul style={{ margin: '14px 0 0', paddingLeft: 20, fontSize: 15, lineHeight: 1.75, color: '#cbd5e1' }}>
-              <li>A tool that confirms discoveries or proves that an object is real.</li>
-              <li>A way to submit astrometry to the Minor Planet Center.</li>
-              <li>Affiliated with or endorsed by NASA, Caltech, ESA or the ZTF collaboration.</li>
+              <li>{t('A tool that confirms discoveries or proves that an object is real.')}</li>
+              <li>{t('A way to submit astrometry to the Minor Planet Center.')}</li>
+              <li>{t('Affiliated with or endorsed by NASA, Caltech, ESA or the ZTF collaboration.')}</li>
             </ul>
           </div>
         </div>
@@ -1026,27 +1031,27 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
       {/* final call to action */}
       <section style={{ ...wrap, padding: 'clamp(70px, 10vw, 130px) 20px clamp(50px, 8vw, 90px)', textAlign: 'center' }}>
         <h2 className="ss-serif" style={{ margin: 0, fontSize: 'clamp(34px, 6vw, 64px)', lineHeight: 1.05, letterSpacing: '-0.02em' }}>
-          See the live sky.
+          {t('See the live sky.')}
         </h2>
         <p style={{ margin: '14px auto 0', maxWidth: 520, fontSize: 16, lineHeight: 1.6, color: '#94a3b8' }}>
-          The observatory runs a fresh sweep on entry. Every candidate opens with its evidence, one query at a time.
+          {t('The observatory runs a fresh sweep on entry. Every candidate opens with its evidence, one query at a time.')}
         </p>
         <div style={{ marginTop: 28 }}>
           <button type="button" className="ss-btn ss-btn-primary" onClick={onEnter} style={{ padding: '16px 34px', fontSize: 18 }}>
-            Enter <ArrowRight size={20} />
+            {t('Enter')} <ArrowRight size={20} className="ss-flip" />
           </button>
         </div>
       </section>
 
       <footer style={{ borderTop: '1px solid rgba(148, 163, 184, 0.14)', padding: '24px 0 34px' }}>
         <div style={{ ...wrap, display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 12, fontSize: 12.5, color: '#64748b' }}>
-          <span>SkySieve AI · independent research prototype</span>
+          <span>{t('SkySieve AI · independent research prototype')}</span>
           <a className="ss-link" href={REPO_URL} target="_blank" rel="noreferrer" style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
             github.com/BondJamesOO7/skysieve-ai <ExternalLink size={12} />
           </a>
         </div>
         <div style={{ ...wrap, marginTop: 10, fontSize: 11.5, lineHeight: 1.6, color: '#475569' }}>
-          Not affiliated with or endorsed by NASA, Caltech, ESA, CDS, IMCCE or the ZTF collaboration. Data come from their public services; all names belong to their owners.
+          {t('Not affiliated with or endorsed by NASA, Caltech, ESA, CDS, IMCCE or the ZTF collaboration. Data come from their public services; all names belong to their owners.')}
         </div>
       </footer>
 
@@ -1064,7 +1069,7 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
         }}
       >
         <button type="button" className="ss-btn ss-btn-primary" onClick={onEnter} tabIndex={showFloating ? 0 : -1} style={{ padding: '11px 20px', fontSize: 14 }}>
-          Enter <ArrowRight size={16} />
+          {t('Enter')} <ArrowRight size={16} className="ss-flip" />
         </button>
       </div>
     </div>
