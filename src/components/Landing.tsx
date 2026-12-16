@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, RefObject } from 'react'
-import { LanguageSelect, useI18n } from '../i18n'
+import { LanguageSelect, useI18n } from './i18n'
 import { ArrowRight, ChevronDown, Database, ExternalLink, Filter, Info, Orbit, ShieldCheck, Telescope } from 'lucide-react'
 
 const REPO_URL = 'https://github.com/BondJamesOO7/skysieve-ai'
