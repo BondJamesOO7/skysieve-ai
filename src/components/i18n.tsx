@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 
 // Interface translations for SkySieve AI. English is the source text: `t('English text')` returns the translation
@@ -227,30 +227,184 @@ export function splitLead(text: string): { lead: string; rest: string } {
   return m ? { lead: m[1], rest: m[2] } : { lead: '', rest: text }
 }
 
+const FLAGS: Record<Lang, ReactNode> = {
+  en: (
+    <svg width="18" height="13" viewBox="0 0 60 40" style={{ borderRadius: 2, flexShrink: 0 }}>
+      <rect width="60" height="40" fill="#B22234" />
+      <path d="M0 6h60M0 12h60M0 18h60M0 24h60M0 30h60M0 36h60" stroke="#fff" strokeWidth="3" />
+      <rect width="26" height="22" fill="#3C3B6E" />
+    </svg>
+  ),
+  zh: (
+    <svg width="18" height="13" viewBox="0 0 60 40" style={{ borderRadius: 2, flexShrink: 0 }}>
+      <rect width="60" height="40" fill="#DE2910" />
+      <polygon points="10,4 11.8,9.5 17.5,9.5 12.9,12.8 14.6,18.2 10,14.9 5.4,18.2 7.1,12.8 2.5,9.5 8.2,9.5" fill="#FFDE00" />
+    </svg>
+  ),
+  hi: (
+    <svg width="18" height="13" viewBox="0 0 60 40" style={{ borderRadius: 2, flexShrink: 0 }}>
+      <rect width="60" height="13.3" fill="#FF9933" />
+      <rect y="13.3" width="60" height="13.4" fill="#FFFFFF" />
+      <rect y="26.7" width="60" height="13.3" fill="#138808" />
+      <circle cx="30" cy="20" r="4.5" fill="none" stroke="#000080" strokeWidth="1.5" />
+    </svg>
+  ),
+  es: (
+    <svg width="18" height="13" viewBox="0 0 60 40" style={{ borderRadius: 2, flexShrink: 0 }}>
+      <rect width="60" height="40" fill="#AA151B" />
+      <rect y="10" width="60" height="20" fill="#F1BF00" />
+    </svg>
+  ),
+  fr: (
+    <svg width="18" height="13" viewBox="0 0 60 40" style={{ borderRadius: 2, flexShrink: 0 }}>
+      <rect width="20" height="40" fill="#002395" />
+      <rect x="20" width="20" height="40" fill="#FFFFFF" />
+      <rect x="40" width="20" height="40" fill="#ED2939" />
+    </svg>
+  ),
+  ar: (
+    <svg width="18" height="13" viewBox="0 0 60 40" style={{ borderRadius: 2, flexShrink: 0 }}>
+      <rect width="60" height="40" fill="#006C35" />
+      <rect x="14" y="17" width="32" height="3" rx="1.5" fill="#FFFFFF" />
+      <rect x="18" y="23" width="24" height="2" rx="1" fill="#FFFFFF" />
+    </svg>
+  ),
+  bn: (
+    <svg width="18" height="13" viewBox="0 0 60 40" style={{ borderRadius: 2, flexShrink: 0 }}>
+      <rect width="60" height="40" fill="#006A4E" />
+      <circle cx="27" cy="20" r="10" fill="#F42A41" />
+    </svg>
+  ),
+  pt: (
+    <svg width="18" height="13" viewBox="0 0 60 40" style={{ borderRadius: 2, flexShrink: 0 }}>
+      <rect width="60" height="40" fill="#009B3A" />
+      <polygon points="30,4 55,20 30,36 5,20" fill="#FEDF00" />
+      <circle cx="30" cy="20" r="8" fill="#002776" />
+    </svg>
+  ),
+  ru: (
+    <svg width="18" height="13" viewBox="0 0 60 40" style={{ borderRadius: 2, flexShrink: 0 }}>
+      <rect width="60" height="13.3" fill="#FFFFFF" />
+      <rect y="13.3" width="60" height="13.4" fill="#0039A6" />
+      <rect y="26.7" width="60" height="13.3" fill="#D52B1E" />
+    </svg>
+  ),
+  ja: (
+    <svg width="18" height="13" viewBox="0 0 60 40" style={{ borderRadius: 2, flexShrink: 0 }}>
+      <rect width="60" height="40" fill="#FFFFFF" />
+      <circle cx="30" cy="20" r="9.5" fill="#BC002D" />
+    </svg>
+  ),
+}
+
 export function LanguageSelect() {
   const { lang, setLang, t } = useI18n()
+  const [open, setOpen] = useState(false)
+  const containerRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const handleClickOutside = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handleClickOutside)
+    return () => document.removeEventListener('mousedown', handleClickOutside)
+  }, [open])
+
   return (
-    <select
-      value={lang}
-      aria-label={t('Language')}
-      title={t('Language')}
-      onChange={(e) => setLang(e.target.value as Lang)}
-      style={{
-        background: 'rgba(15, 23, 42, 0.85)',
-        color: '#e2e8f0',
-        border: '1px solid rgba(148, 163, 184, 0.35)',
-        borderRadius: 10,
-        padding: '7px 10px',
-        fontSize: 12,
-        fontWeight: 700,
-        cursor: 'pointer',
-      }}
-    >
-      {LANGS.map((l) => (
-        <option key={l.code} value={l.code} style={{ background: '#0b1020', color: '#e2e8f0' }}>
-          {l.native}
-        </option>
-      ))}
-    </select>
+    <div ref={containerRef} style={{ position: 'relative', display: 'inline-block' }}>
+      <button
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        aria-label={t('Language')}
+        title={t('Language')}
+        aria-expanded={open}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 7,
+          background: 'rgba(15, 23, 42, 0.85)',
+          color: '#e2e8f0',
+          border: '1px solid rgba(148, 163, 184, 0.35)',
+          borderRadius: 10,
+          padding: '7px 11px',
+          fontSize: 12,
+          fontWeight: 700,
+          cursor: 'pointer',
+          letterSpacing: '0.03em',
+        }}
+      >
+        {FLAGS[lang]}
+        <span>{lang.toUpperCase()}</span>
+        <span style={{ fontSize: 9, opacity: 0.7, marginLeft: 1 }}>{open ? '▲' : '▼'}</span>
+      </button>
+
+      {open && (
+        <div
+          role="listbox"
+          style={{
+            position: 'absolute',
+            top: 'calc(100% + 8px)',
+            right: 0,
+            zIndex: 999,
+            display: 'grid',
+            gridTemplateColumns: 'repeat(2, minmax(135px, 1fr))',
+            gap: '4px 10px',
+            background: 'rgba(9, 14, 32, 0.96)',
+            backdropFilter: 'blur(12px)',
+            border: '1px solid rgba(56, 189, 248, 0.25)',
+            borderRadius: 12,
+            padding: 10,
+            boxShadow: '0 14px 34px rgba(0, 0, 0, 0.65)',
+          }}
+        >
+          {LANGS.map((l) => {
+            const active = l.code === lang
+            return (
+              <button
+                key={l.code}
+                type="button"
+                role="option"
+                aria-selected={active}
+                onClick={() => {
+                  setLang(l.code)
+                  setOpen(false)
+                }}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: '7px 10px',
+                  borderRadius: 8,
+                  border: active ? '1px solid rgba(34, 197, 94, 0.4)' : '1px solid transparent',
+                  background: active ? 'rgba(34, 197, 94, 0.14)' : 'transparent',
+                  color: active ? '#86efac' : '#e2e8f0',
+                  fontSize: 12,
+                  fontWeight: active ? 700 : 500,
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                <span
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: '50%',
+                    background: active ? '#22c55e' : 'rgba(148, 163, 184, 0.35)',
+                    flexShrink: 0,
+                  }}
+                />
+                {FLAGS[l.code]}
+                <span>{l.native}</span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+    </div>
   )
 }
+
