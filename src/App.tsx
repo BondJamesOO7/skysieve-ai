@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Compass,
   Copy,
@@ -30,6 +34,7 @@ import type { ExplainResponse, MeasuredTokenStats, ScanResponse, SkyCandidate } 
 import { ArchivalBacktestPanel } from './components/ArchivalBacktestPanel'
 import { CandidateEvidenceAside } from './components/CandidateEvidenceAside'
 import { CONSTELLATIONS, GlobalStyles, Landing, projectAitoff, SOURCES, STAGES } from './components/Landing'
+import { I18nProvider, LanguageSelect, splitLead, useI18n } from './i18n'
 import {
   computePlus12hPosition,
   DEFAULT_OBSERVATORY,
@@ -39,7 +44,7 @@ import {
 
 const REPO_URL = 'https://github.com/BondJamesOO7/skysieve-ai'
 
-type Route = 'landing' | 'observatory' | 'benchmark' | 'about'
+type Route = 'landing' | 'observatory' | 'benchmark' | 'about' | 'object'
 type View = Exclude<Route, 'landing'>
 
 const ROUTE_HASH: Record<Route, string> = {
@@ -47,12 +52,23 @@ const ROUTE_HASH: Record<Route, string> = {
   observatory: '#/observatory',
   benchmark: '#/benchmark',
   about: '#/about',
+  object: '#/observatory',
 }
 
-function parseRoute(hash: string): Route {
-  const key = hash.replace(/^#\/?/, '').split(/[?&/]/)[0].toLowerCase()
-  if (key === 'observatory' || key === 'benchmark' || key === 'about') return key
-  return 'landing'
+function parseHash(hash: string): { route: Route; objectId: string | null } {
+  const parts = hash.replace(/^#\/?/, '').split(/[?&]/)[0].split('/')
+  const key = (parts[0] || '').toLowerCase()
+  if (key === 'object' && parts[1]) {
+    let id = parts[1]
+    try {
+      id = decodeURIComponent(id)
+    } catch {
+      // keep the raw value
+    }
+    return { route: 'object', objectId: id }
+  }
+  if (key === 'observatory' || key === 'benchmark' || key === 'about') return { route: key, objectId: null }
+  return { route: 'landing', objectId: null }
 }
 
 const TABS: Array<{ id: View; label: string; icon: typeof Compass }> = [
@@ -107,6 +123,7 @@ function SkyDomeCanvas({
   onSelect: (id: string) => void
   height?: number | string
 }) {
+  const { t: tr } = useI18n()
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const [hoveredId, setHoveredId] = useState<string | null>(null)
   const [centerRa, setCenterRa] = useState<number>(180)
@@ -471,7 +488,7 @@ function SkyDomeCanvas({
         }}
       >
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#fbbf24' }}>
-          <span style={{ width: 8, height: 8, borderRadius: 99, background: '#fbbf24', display: 'inline-block' }} /> High Heuristic Priority
+          <span style={{ width: 8, height: 8, borderRadius: 99, background: '#fbbf24', display: 'inline-block' }} /> {tr('High Heuristic Priority')}
         </span>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#34d399' }}>
           <span style={{ width: 8, height: 8, borderRadius: 99, background: '#34d399', display: 'inline-block' }} /> NASA JPL Scout
@@ -479,8 +496,8 @@ function SkyDomeCanvas({
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#38bdf8' }}>
           <span style={{ width: 8, height: 8, borderRadius: 99, background: '#38bdf8', display: 'inline-block' }} /> ZTF / ALeRCE
         </span>
-        <span style={{ color: 'rgba(52, 211, 153, 0.85)' }}>┄ +12h Linear Extrapolation</span>
-        <span style={{ color: 'rgba(251, 191, 36, 0.7)' }}>--- Ecliptic</span>
+        <span style={{ color: 'rgba(52, 211, 153, 0.85)' }}>┄ {tr('+12h Linear Extrapolation')}</span>
+        <span style={{ color: 'rgba(251, 191, 36, 0.7)' }}>--- {tr('Ecliptic')}</span>
       </div>
 
       <div
@@ -546,21 +563,22 @@ function SkyDomeCanvas({
           pointerEvents: 'none',
         }}
       >
-        DRAG TO ROTATE SKY · SCROLL TO ZOOM
+        {tr('DRAG TO ROTATE SKY · SCROLL TO ZOOM')}
       </div>
     </div>
   )
 }
 
 function LightCurveChart({ candidate }: { candidate: SkyCandidate }) {
+  const { t: tr } = useI18n()
   const points = candidate.lightCurve
 
   if (points.length === 0) {
     return (
       <div style={{ background: '#040711', border: '1px solid #1e293b', borderRadius: 12, padding: 10 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: '#94a3b8', marginBottom: 4 }}>
-          <span>REAL PHOTOMETRIC LIGHT CURVE</span>
-          <span style={{ fontFamily: 'monospace', color: '#64748b' }}>0 epochs</span>
+          <span>{tr('REAL PHOTOMETRIC LIGHT CURVE')}</span>
+          <span style={{ fontFamily: 'monospace', color: '#64748b' }}>{tr('{n} epochs', { n: 0 })}</span>
         </div>
         <div style={{ fontSize: 11, color: '#94a3b8', padding: '10px 0' }}>
           {candidate.archive === 'NASA JPL Scout'
@@ -595,7 +613,7 @@ function LightCurveChart({ candidate }: { candidate: SkyCandidate }) {
   return (
     <div style={{ background: '#040711', border: '1px solid #1e293b', borderRadius: 12, padding: 10 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: '#94a3b8', marginBottom: 4 }}>
-        <span>REAL ALeRCE ZTF LIGHT CURVE (BRIGHTER ↑)</span>
+        <span>{tr('REAL ALeRCE ZTF LIGHT CURVE (BRIGHTER ↑)')}</span>
         <span style={{ fontFamily: 'monospace', color: '#38bdf8' }}>
           {points.length} real dets · MJD {minMjd.toFixed(1)}–{maxMjd.toFixed(1)}
         </span>
@@ -746,7 +764,8 @@ function findBenchmarkScroller(root: HTMLElement | null): HTMLElement | null {
   return best
 }
 
-function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => void }) {
+function Observatory({ view, objectId, navigate }: { view: View; objectId: string | null; navigate: (r: Route, id?: string) => void }) {
+  const { t: tr } = useI18n()
   const [data, setData] = useState<ScanResponse | null>(null)
   const [scanError, setScanError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -771,7 +790,6 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
   })
   const explainedObjectIdsRef = useRef<Set<string>>(new Set())
   const audioCtxRef = useRef<AudioContext | null>(null)
-  const swarmAsideRef = useRef<HTMLElement | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
   const benchRef = useRef<HTMLDivElement | null>(null)
   const motionAllowed = () =>
@@ -803,12 +821,11 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
     )
   }
 
-  const handleSelectCandidate = (item: SkyCandidate, scrollToSwarm = false) => {
+  // Selecting a detection (from the list or from the sky map) opens its own dossier page.
+  const handleSelectCandidate = (item: SkyCandidate, openPage = true) => {
     setSelectedId(item.id)
     if (sonarEnabled) playCosmicPing(audioCtxRef, item.skeptic.heuristicScore, false)
-    if (scrollToSwarm && swarmAsideRef.current) {
-      swarmAsideRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-    }
+    if (openPage) navigate('object', item.id)
   }
 
   const handleCandidateUpdated = (updated: SkyCandidate) => {
@@ -907,7 +924,7 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
   // so visitors of the landing page do not trigger any external request.
   const startedRef = useRef(false)
   useEffect(() => {
-    if (view !== 'observatory' || startedRef.current) return
+    if ((view !== 'observatory' && view !== 'object') || startedRef.current) return
     startedRef.current = true
     requestBrowserLocation()
     void runScan('all')
@@ -932,6 +949,10 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
     return true
   })
   const selected = candidates.find((c) => c.id === selectedId) ?? candidates[0] ?? null
+  const objectCandidate = view === 'object' && objectId ? (data?.candidates ?? []).find((c) => c.id === objectId) ?? null : null
+  const objectIndex = objectCandidate ? candidates.findIndex((c) => c.id === objectCandidate.id) : -1
+  const prevCandidate = objectIndex > 0 ? candidates[objectIndex - 1] : null
+  const nextCandidate = objectIndex >= 0 && objectIndex < candidates.length - 1 ? candidates[objectIndex + 1] : null
 
   const exportDossier = (item: SkyCandidate, vis: VisibilityReport, explain: ExplainResponse | null) => {
     const payload = {
@@ -960,7 +981,7 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
     () => setBenchAutoScroll(false),
   )
 
-  const modeLabel = (m: 'all' | 'nasa' | 'ztf') => (m === 'all' ? 'All streams' : m === 'nasa' ? 'NASA JPL Scout' : 'ZTF / ALeRCE')
+  const modeLabel = (m: 'all' | 'nasa' | 'ztf') => (m === 'all' ? tr('All streams') : m === 'nasa' ? 'NASA JPL Scout' : 'ZTF / ALeRCE')
   const panel = {
     borderRadius: 18,
     border: '1px solid rgba(148, 163, 184, 0.16)',
@@ -983,7 +1004,7 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
           <button
             type="button"
             onClick={() => navigate('landing')}
-            title="Back to the start page"
+            title={tr('Back to the start page')}
             aria-label="SkySieve AI, back to the start page"
             style={{ display: 'flex', alignItems: 'center', gap: 10, background: 'transparent', color: 'inherit', padding: 0, cursor: 'pointer' }}
           >
@@ -1009,24 +1030,25 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
           </button>
 
           <nav className="ss-tabs" aria-label="Sections">
-            {TABS.map((t) => {
-              const Icon = t.icon
+            {TABS.map((tab) => {
+              const Icon = tab.icon
               return (
                 <button
-                  key={t.id}
+                  key={tab.id}
                   type="button"
                   className="ss-tab"
-                  aria-current={view === t.id ? 'page' : undefined}
-                  onClick={() => navigate(t.id)}
+                  aria-current={view === tab.id || (tab.id === 'observatory' && view === 'object') ? 'page' : undefined}
+                  onClick={() => navigate(tab.id)}
                   style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
                 >
                   <Icon size={14} />
-                  <span>{t.label}</span>
+                  <span>{tr(tab.label)}</span>
                 </button>
               )
             })}
           </nav>
 
+          <LanguageSelect />
           <span
             className="ss-hide-sm"
             style={{
@@ -1040,7 +1062,7 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
               border: crossMatchAllUnavailable ? '1px solid rgba(245, 158, 11, 0.38)' : '1px solid rgba(16,185,129,0.35)',
             }}
           >
-            {crossMatchAllUnavailable ? '● PARTIAL VERIFICATION (CROSS-MATCH UNAVAILABLE)' : '● VERIFIABLE 5-STAGE PIPELINE'}
+            {crossMatchAllUnavailable ? '● ' + tr('PARTIAL VERIFICATION (CROSS-MATCH UNAVAILABLE)') : '● ' + tr('VERIFIABLE 5-STAGE PIPELINE')}
           </span>
         </div>
       </header>
@@ -1050,7 +1072,7 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
         <div style={{ display: view === 'observatory' ? 'flex' : 'none', flexDirection: 'column', gap: 18 }}>
           {scanError && (
             <div style={{ borderRadius: 12, border: '1px solid rgba(244, 63, 94, 0.5)', background: 'rgba(244, 63, 94, 0.14)', padding: '12px 14px', fontSize: 12, color: '#fecdd3' }}>
-              <strong>Sweep API Error:</strong> {scanError}
+              <strong>{tr('Sweep API Error:')}</strong> {scanError}
             </div>
           )}
 
@@ -1106,7 +1128,7 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
                 }}
               >
                 {sonarEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
-                <span>Sonar {sonarEnabled ? 'ON' : 'OFF'}</span>
+                <span>Sonar {sonarEnabled ? tr('ON') : tr('OFF')}</span>
               </button>
               <button
                 type="button"
@@ -1127,7 +1149,7 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
                 }}
               >
                 <RefreshCw size={14} className={loading ? 'ss-spin' : undefined} />
-                <span>{loading ? 'Querying...' : 'Run sweep'}</span>
+                <span>{loading ? tr('Querying...') : tr('Run sweep')}</span>
               </button>
             </div>
           </div>
@@ -1136,10 +1158,10 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 10 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 700, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#7dd3fc' }}>
                 <Compass size={15} />
-                <span>All-sky view · Aitoff projection · +12h linear motion vectors</span>
+                <span>{tr('All-sky view · Aitoff projection · +12h linear motion vectors')}</span>
               </div>
               <span style={{ fontSize: 11, fontFamily: 'monospace', color: '#94a3b8' }}>
-                {data?.scannedAt ? `LAST SWEEP: ${data.scannedAt.replace('T', ' ').slice(0, 19)} UTC` : 'INITIALIZING...'}
+                {data?.scannedAt ? `${tr('LAST SWEEP:')} ${data.scannedAt.replace('T', ' ').slice(0, 19)} UTC` : tr('INITIALIZING...')}
               </span>
             </div>
             <SkyDomeCanvas
@@ -1151,43 +1173,43 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
                 if (found) handleSelectCandidate(found, true)
               }}
             />
-            <div style={{ marginTop: 6, fontSize: 11, color: '#64748b' }}>{geoStatus}</div>
+            <div style={{ marginTop: 6, fontSize: 11, color: '#64748b' }}>{tr(geoStatus)}</div>
           </section>
 
         <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 12 }}>
           <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <Database size={14} color="#38bdf8" /> <span>Candidates &amp; Sky Spread</span>
+              <Database size={14} color="#38bdf8" /> <span>{tr('Candidates & Sky Spread')}</span>
             </div>
             <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#fff' }}>{data?.batchStats.objectsScanned ?? '—'}</div>
             {data && (
               <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2, fontFamily: 'monospace' }}>
-                {data.batchStats.skySpread.regionsQueried} ZTF regions · ΔRA {data.batchStats.skySpread.raSpanDeg}° · ΔDec {data.batchStats.skySpread.decSpanDeg}°
+                {tr('{n} ZTF regions · ΔRA {ra}° · ΔDec {dec}°', { n: data.batchStats.skySpread.regionsQueried, ra: data.batchStats.skySpread.raSpanDeg, dec: data.batchStats.skySpread.decSpanDeg })}
               </div>
             )}
           </div>
 
           <div style={{ borderRadius: 16, border: '1px solid rgba(251, 191, 36, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <AlertTriangle size={14} color="#fbbf24" /> <span>High Heuristic Priority (&ge;75)</span>
+              <AlertTriangle size={14} color="#fbbf24" /> <span>{tr('High Heuristic Priority (≥75)')}</span>
             </div>
             <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#fbbf24' }}>{data?.batchStats.highPriorityHeuristic ?? '—'}</div>
             {data && (
               <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2, fontFamily: 'monospace' }}>
-                Long-lived variables (&ge;15 dets): {data.batchStats.longLivedVariableCount}
+                {tr('Long-lived variables (≥15 dets): {n}', { n: data.batchStats.longLivedVariableCount })}
               </div>
             )}
           </div>
 
           <div style={{ borderRadius: 16, border: '1px solid rgba(52, 211, 153, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <Orbit size={14} color="#34d399" /> <span>ZTF With 0 Catalog/SSO Matches</span>
+              <Orbit size={14} color="#34d399" /> <span>{tr('ZTF With 0 Catalog/SSO Matches')}</span>
             </div>
             <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#34d399' }}>
               {data?.batchStats.noCatalogMatchZtfCount ?? '—'}
               {data && data.batchStats.crossMatchUnavailableCount > 0 && (
                 <span style={{ fontSize: 11, fontWeight: 600, color: '#fbbf24', marginLeft: 8 }}>
-                  ({data.batchStats.crossMatchUnavailableCount} unavailable)
+                  {tr('({n} unavailable)', { n: data.batchStats.crossMatchUnavailableCount })}
                 </span>
               )}
             </div>
@@ -1195,14 +1217,14 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
 
           <div style={{ borderRadius: 16, border: '1px solid rgba(147, 197, 253, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <Cpu size={14} color="#93c5fd" /> <span>Est. Cost / 1k Explained (Paid Rates)</span>
+              <Cpu size={14} color="#93c5fd" /> <span>{tr('Est. Cost / 1k Explained (Paid Rates)')}</span>
             </div>
             <div style={{ marginTop: 8, fontSize: 24, fontWeight: 800, color: '#93c5fd' }}>
-              {tokenStats.avgCostPer1kExplainedUsd !== null ? `$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)}` : 'No LLM calls'}
+              {tokenStats.avgCostPer1kExplainedUsd !== null ? `$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)}` : tr('No LLM calls')}
             </div>
             <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2 }}>
-             {tokenStats.objectsExplained < 100 ? `Preliminary (n = ${tokenStats.objectsExplained} < 100); $0.00 actual on free tier`
-               : `Sample n = ${tokenStats.objectsExplained} ($0.00 actual on free tier)`}
+             {tokenStats.objectsExplained < 100 ? tr('Preliminary (n = {n} < 100); $0.00 actual on free tier', { n: tokenStats.objectsExplained })
+               : tr('Sample n = {n} ($0.00 actual on free tier)', { n: tokenStats.objectsExplained })}
              </div> 
                             </div>
                 </section>
@@ -1228,9 +1250,9 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
             >
               <span style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, fontSize: 11, fontWeight: 800, letterSpacing: '0.07em', textTransform: 'uppercase', color: '#38bdf8' }}>
                 <Sparkles size={14} />
-                <span>Measured LLM telemetry &amp; cost accounting</span>
+                <span>{tr('Measured LLM telemetry & cost accounting')}</span>
                 <span style={{ padding: '2px 7px', borderRadius: 999, background: 'rgba(245, 158, 11, 0.2)', color: '#fcd34d', border: '1px solid rgba(245, 158, 11, 0.45)' }}>
-                  {tokenStats.objectsExplained < 100 ? `PROJECTION DISABLED (n = ${tokenStats.objectsExplained} < 100)` : `MEASURED (n = ${tokenStats.objectsExplained})`}
+                  {tokenStats.objectsExplained < 100 ? tr('PROJECTION DISABLED (n = {n} < 100)', { n: tokenStats.objectsExplained }) : tr('MEASURED (n = {n})', { n: tokenStats.objectsExplained })}
                 </span>
               </span>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12, color: '#94a3b8' }}>
@@ -1244,34 +1266,33 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
             {telemetryOpen && (
               <div style={{ padding: '0 18px 18px' }}>
                 <p style={{ margin: '0 0 6px', fontSize: 13, color: '#cbd5e1' }}>
-                  Deterministic sweep (Scout, ALeRCE, Cross-Match, SkyBoT, Orbit Linker, Skeptic rules) costs <strong>$0.00 in LLM tokens per scanned object</strong>.
-                  LLM tokens are used only per explained object ({tokenStats.lastModel ? `model: ${tokenStats.lastModel}` : 'awaiting first call'}), with costs estimated at paid rates ($0.00 actual spend on Google AI Studio free tier).
+                  {tr('Deterministic sweep (Scout, ALeRCE, Cross-Match, SkyBoT, Orbit Linker, Skeptic rules) costs $0.00 in LLM tokens per scanned object. LLM tokens are used only per explained object ({model}), with costs estimated at paid rates ($0.00 actual spend on the Google AI Studio free tier).', { model: tokenStats.lastModel ? `model: ${tokenStats.lastModel}` : tr('awaiting first call') })}
                 </p>
                 <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid rgba(148,163,184,0.16)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
                   <div>
-                    <div style={{ fontSize: 11, color: '#94a3b8' }}>Session measured LLM usage (n = {tokenStats.objectsExplained})</div>
+                    <div style={{ fontSize: 11, color: '#94a3b8' }}>{tr('Session measured LLM usage (n = {n})', { n: tokenStats.objectsExplained })}</div>
                     <div style={{ marginTop: 2, fontSize: 18, fontWeight: 800, color: '#34d399' }}>
                       {tokenStats.totalTokens.toLocaleString()} tokens · ${tokenStats.measuredCostUsd.toFixed(6)} est.
                     </div>
                     <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
-                      {tokenStats.promptTokens} in / {tokenStats.completionTokens} out · {tokenStats.pricingBasis ?? 'not yet measured'}
+                      {tokenStats.promptTokens} in / {tokenStats.completionTokens} out · {tokenStats.pricingBasis ?? tr('not yet measured')}
                     </div>
                   </div>
                   <div>
-                    <div style={{ fontSize: 11, color: '#94a3b8' }}>Large-scale dollar projection</div>
+                    <div style={{ fontSize: 11, color: '#94a3b8' }}>{tr('Large-scale dollar projection')}</div>
                     <div style={{ marginTop: 2, fontSize: 15, fontWeight: 800, color: '#fcd34d' }}>
                       {tokenStats.objectsExplained >= 100 && tokenStats.avgCostPer1kExplainedUsd !== null
-                        ? `~$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)} per 1k explained (est. paid rates)`
-                        : `Disabled until n >= 100 explanations (current n = ${tokenStats.objectsExplained})`}
+                        ? tr('~{cost} per 1k explained (est. paid rates)', { cost: '$' + tokenStats.avgCostPer1kExplainedUsd.toFixed(3) })
+                        : tr('Disabled until n >= 100 explanations (current n = {n})', { n: tokenStats.objectsExplained })}
                     </div>
                     <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
-                      Avoids extrapolating multi-million object budgets from tiny samples.
+                      {tr('Avoids extrapolating multi-million object budgets from tiny samples.')}
                     </div>
                   </div>
                   <div>
-                    <div style={{ fontSize: 11, color: '#94a3b8' }}>Per-scanned vs per-explained cost</div>
+                    <div style={{ fontSize: 11, color: '#94a3b8' }}>{tr('Per-scanned vs per-explained cost')}</div>
                     <div style={{ marginTop: 3, fontSize: 12, fontWeight: 600, color: '#e2e8f0' }}>
-                      Scanned: $0.000/1k · Explained: {tokenStats.avgCostPer1kExplainedUsd !== null ? `$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)}/1k (est. paid)` : 'n/a'}
+                      {tr('Scanned: $0.000/1k · Explained: {x}', { x: tokenStats.avgCostPer1kExplainedUsd !== null ? `$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)}/1k (est. paid)` : 'n/a' })}
                     </div>
                   </div>
                 </div>
@@ -1279,11 +1300,12 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
             )}
           </section>
 
-        <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 20, alignItems: 'start' }}>
+        <section style={{ display: 'grid', gridTemplateColumns: '1fr', gap: 20, alignItems: 'start' }}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#cbd5e1' }}>
-                <Radar size={15} color="#38bdf8" /> <span>Triaged Detections ({candidates.length})</span>
+                <Radar size={15} color="#38bdf8" /> <span>{tr('Triaged Detections')} ({candidates.length})</span>
+                <span style={{ fontSize: 11, fontWeight: 500, letterSpacing: 0, textTransform: 'none', color: '#64748b' }}>{tr('· click one to open its dossier')}</span>
               </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
               <button
@@ -1305,7 +1327,7 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
                   border: '1px solid rgba(148, 163, 184, 0.25)',
                 }}
               >
-                {autoScroll ? <Pause size={12} /> : <Play size={12} />} <span>Auto-scroll</span>
+                {autoScroll ? <Pause size={12} /> : <Play size={12} />} <span>{tr('Auto-scroll')}</span>
               </button>
               <button
                 type="button"
@@ -1324,24 +1346,24 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
                   border: '1px solid rgba(148, 163, 184, 0.25)',
                 }}
               >
-                <Filter size={12} /> <span>ZTF 0 Catalog/SSO Matches Only</span>
+                <Filter size={12} /> <span>{tr('ZTF 0 Catalog/SSO Matches Only')}</span>
               </button>
               </div>
             </div>
 
             {loading || (!data && !scanError) ? (
               <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15,23,42,0.5)', padding: 48, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
-                <Loader2 size={18} style={{ display: 'inline', marginRight: 8 }} /> Querying Scout, Multi-Region ALeRCE, SIMBAD, Gaia DR3 &amp; SkyBoT...
+                <Loader2 size={18} style={{ display: 'inline', marginRight: 8 }} /> {tr('Querying Scout, Multi-Region ALeRCE, SIMBAD, Gaia DR3 & SkyBoT...')}
               </div>
             ) : candidates.length === 0 ? (
               <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15,23,42,0.5)', padding: 32, textAlign: 'center', color: '#94a3b8', fontSize: 12 }}>
-                {scanError ? 'No candidates loaded due to API error above.' : 'No candidates match the current filter.'}
+                {scanError ? tr('No candidates loaded due to API error above.') : tr('No candidates match the current filter.')}
               </div>
             ) : (
               <div
                 ref={listRef}
                 data-ss="candidate-list"
-                style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 860, overflowY: 'auto', paddingRight: 4 }}
+                style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 380px), 1fr))', gap: 10, alignContent: 'start', maxHeight: 700, overflowY: 'auto', paddingRight: 4 }}
               >
                 {candidates.map((item) => {
                   const active = selected?.id === item.id
@@ -1387,12 +1409,12 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
                           </span>
                           {item.skeptic.isLongLivedVariable && (
                             <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 6px', borderRadius: 6, background: 'rgba(168, 85, 247, 0.2)', color: '#d8b4fe' }}>
-                              Long-lived variable, not a new transient
+                              {tr('Long-lived variable, not a new transient')}
                             </span>
                           )}
                           {faintWarning && (
                             <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 6px', borderRadius: 6, background: 'rgba(244, 63, 94, 0.18)', color: '#fda4af' }}>
-                              V &gt; 22 (faint/faded)
+                              {tr('V > 22 (faint/faded)')}
                             </span>
                           )}
                         </div>
@@ -1444,8 +1466,11 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
                           }}
                         >
                           {isCopied ? <Check size={11} /> : <Copy size={11} />}
-                          <span>{isCopied ? 'Copied RA/Dec' : 'Copy Coordinates'}</span>
+                          <span>{isCopied ? tr('Copied RA/Dec') : tr('Copy Coordinates')}</span>
                         </button>
+                        <span style={{ marginInlineStart: 'auto', display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, fontWeight: 700, color: '#7dd3fc' }}>
+                          {tr('Open dossier')} <ArrowRight size={12} className="ss-flip" />
+                        </span>
                       </div>
                     </div>
                   )
@@ -1454,30 +1479,87 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
             )}
           </div>
 
-          <aside ref={swarmAsideRef}>
-            <CandidateEvidenceAside
-              selected={selected}
-              observer={observer}
-              onObserverChange={setObserver}
-              onRequestBrowserLocation={requestBrowserLocation}
-              onCandidateUpdated={handleCandidateUpdated}
-              onUsageLogged={handleUsageLogged}
-              onExportJson={exportDossier}
-              lightCurveSlot={selected ? <LightCurveChart candidate={selected} /> : null}
-            />
-          </aside>
         </section>
         </div>
+
+        {/* ---------------- Object (dossier) page: only the data of the chosen detection ---------------- */}
+        {view === 'object' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 14, maxWidth: 1040, margin: '0 auto', width: '100%' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <button type="button" className="ss-btn ss-btn-ghost" onClick={() => navigate('observatory')} style={{ padding: '8px 14px', fontSize: 13 }}>
+                <ArrowLeft size={15} className="ss-flip" /> {tr('Back to the observatory')}
+              </button>
+              {objectCandidate && objectIndex >= 0 && candidates.length > 1 && (
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="ss-btn ss-btn-ghost"
+                    disabled={!prevCandidate}
+                    aria-label="Previous detection"
+                    onClick={() => prevCandidate && handleSelectCandidate(prevCandidate)}
+                    style={{ padding: '8px 12px', fontSize: 12, opacity: prevCandidate ? 1 : 0.4, cursor: prevCandidate ? 'pointer' : 'default' }}
+                  >
+                    <ChevronLeft size={15} className="ss-flip" /> {tr('Prev')}
+                  </button>
+                  <span style={{ fontSize: 12, fontFamily: 'monospace', color: '#94a3b8' }}>
+                    {objectIndex + 1} / {candidates.length}
+                  </span>
+                  <button
+                    type="button"
+                    className="ss-btn ss-btn-ghost"
+                    disabled={!nextCandidate}
+                    aria-label="Next detection"
+                    onClick={() => nextCandidate && handleSelectCandidate(nextCandidate)}
+                    style={{ padding: '8px 12px', fontSize: 12, opacity: nextCandidate ? 1 : 0.4, cursor: nextCandidate ? 'pointer' : 'default' }}
+                  >
+                    {tr('Next')} <ChevronRight size={15} className="ss-flip" />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {objectCandidate ? (
+              <aside>
+                <CandidateEvidenceAside
+                  key={objectCandidate.id}
+                  selected={objectCandidate}
+                  observer={observer}
+                  onObserverChange={setObserver}
+                  onRequestBrowserLocation={requestBrowserLocation}
+                  onCandidateUpdated={handleCandidateUpdated}
+                  onUsageLogged={handleUsageLogged}
+                  onExportJson={exportDossier}
+                  lightCurveSlot={<LightCurveChart candidate={objectCandidate} />}
+                />
+              </aside>
+            ) : loading || (!data && !scanError) ? (
+              <div style={{ ...panel, padding: 48, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
+                <Loader2 size={18} className="ss-spin" style={{ display: 'inline', marginRight: 8 }} /> {tr('Running a sweep to find this detection...')}
+              </div>
+            ) : (
+              <div style={{ ...panel, padding: 28, textAlign: 'center' }} data-ss="object-not-found">
+                <div className="ss-serif" style={{ fontSize: 24, fontWeight: 600 }}>{tr('This detection is not in the current sweep')}</div>
+                <p style={{ margin: '10px auto 0', maxWidth: 560, fontSize: 14, lineHeight: 1.65, color: '#94a3b8' }}>
+                  {scanError ? tr('The sweep failed: {error}', { error: scanError }) : tr('“{id}” may have dropped out of the live feeds since the link was created. Every sweep reads the archives again, so results change over time.', { id: objectId ?? '' })}
+                </p>
+                <div style={{ marginTop: 16 }}>
+                  <button type="button" className="ss-btn ss-btn-primary" onClick={() => navigate('observatory')} style={{ padding: '10px 18px', fontSize: 14 }}>
+                    {tr('Back to the observatory')}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* ---------------- Benchmark tab ---------------- */}
         <div style={{ display: view === 'benchmark' ? 'flex' : 'none', flexDirection: 'column', gap: 18 }}>
           <section style={{ ...panel, padding: '20px 22px' }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
               <div style={{ flex: '1 1 480px' }}>
-                <div className="ss-serif" style={{ fontSize: 28, fontWeight: 600, letterSpacing: '-0.01em' }}>Benchmark</div>
+                <div className="ss-serif" style={{ fontSize: 28, fontWeight: 600, letterSpacing: '-0.01em' }}>{tr('Benchmark')}</div>
                 <p style={{ margin: '8px 0 0', maxWidth: 820, fontSize: 14, lineHeight: 1.65, color: '#94a3b8' }}>
-                  The triage rules are frozen and tested on a development set and a separate holdout. Labels from the ALeRCE classifiers are shown as
-                  classifier labels, not ground truth. Small samples come with confidence intervals; read them before reading the percentages.
+                  {tr('The triage rules are frozen and tested on a development set and a separate holdout. Labels from the ALeRCE classifiers are shown as classifier labels, not ground truth. Small samples come with confidence intervals; read them before reading the percentages.')}
                 </p>
               </div>
               <button
@@ -1499,7 +1581,7 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
                   border: '1px solid rgba(148, 163, 184, 0.25)',
                 }}
               >
-                {benchAutoScroll ? <Pause size={13} /> : <Play size={13} />} <span>Auto-scroll table</span>
+                {benchAutoScroll ? <Pause size={13} /> : <Play size={13} />} <span>{tr('Auto-scroll table')}</span>
               </button>
             </div>
           </section>
@@ -1512,10 +1594,9 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
         {view === 'about' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
             <section style={{ ...panel, padding: '22px 24px' }}>
-              <div className="ss-serif" style={{ fontSize: 28, fontWeight: 600, letterSpacing: '-0.01em' }}>About SkySieve AI</div>
+              <div className="ss-serif" style={{ fontSize: 28, fontWeight: 600, letterSpacing: '-0.01em' }}>{tr('About SkySieve AI')}</div>
               <p style={{ margin: '10px 0 0', maxWidth: 860, fontSize: 14.5, lineHeight: 1.7, color: '#cbd5e1' }}>
-                SkySieve AI is an independent research prototype. It triages candidates that NASA JPL Scout and the ZTF survey (through the ALeRCE broker) have already
-                published, and attaches to each one the evidence behind every check: the query, the response and a link to verify it.
+                {tr('SkySieve AI is an independent research prototype. It triages candidates that NASA JPL Scout and the ZTF survey (through the ALeRCE broker) have already published, and attaches to each one the evidence behind every check: the query, the response and a link to verify it.')}
               </p>
               <div style={{ marginTop: 18, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12 }}>
                 {STAGES.map((s, i) => {
@@ -1528,45 +1609,36 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
                           {i + 1} · {s.title}
                         </span>
                       </div>
-                      <p style={{ margin: '8px 0 0', fontSize: 12.5, lineHeight: 1.6, color: '#94a3b8' }}>{s.text}</p>
-                      <div style={{ marginTop: 8, fontSize: 11, fontWeight: 700, color: s.llm === 'No LLM' ? '#6ee7b7' : '#fcd34d' }}>{s.llm}</div>
+                      <p style={{ margin: '8px 0 0', fontSize: 12.5, lineHeight: 1.6, color: '#94a3b8' }}>{tr(s.text)}</p>
+                      <div style={{ marginTop: 8, fontSize: 11, fontWeight: 700, color: s.llm === 'No LLM' ? '#6ee7b7' : '#fcd34d' }}>{tr(s.llm)}</div>
                     </div>
                   )
                 })}
               </div>
             </section>
 
-        <section
-          style={{
-            borderRadius: 16,
-            border: '1px solid #1e293b',
-            background: 'rgba(15, 23, 42, 0.65)',
-            padding: 18,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#cbd5e1', marginBottom: 8 }}>
-            <Info size={15} color="#38bdf8" />
-            <span>Status and Limitations</span>
-          </div>
-          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12, lineHeight: 1.65, color: '#94a3b8' }}>
-            <li>
-              <strong style={{ color: '#e2e8f0' }}>Upstream Dependency:</strong> SkySieve AI prioritizes candidates already published by{' '}
-              <strong>NASA JPL CNEOS Scout</strong> and <strong>ZTF / ALeRCE</strong> (sampled across 4 sky regions + 14-day discovery window). Objects with &ge;15 detections are flagged as long-lived variables rather than new transients.
-            </li>
-            <li>
-              <strong style={{ color: '#e2e8f0' }}>No Discovery Confirmation or MPC Submission:</strong> Cannot confirm discoveries, prove physical reality, or submit astrometry to the Minor Planet Center (MPC).
-            </li>
-            <li>
-              <strong style={{ color: '#e2e8f0' }}>Catalog &amp; Known-Object Rule:</strong> SIMBAD &amp; Gaia DR3 (3″) + SkyBoT (30″) run only on stationary ZTF alerts and are marked <code style={{ color: '#7dd3fc' }}>N/A</code> for moving Scout tracklets. SIMBAD rejects only persistent astrophysical types (stars, galaxies, AGN/QSO, CV, variables) and ignores <code style={{ color: '#7dd3fc' }}>SN*</code>/transient types or the target&apos;s own ZTF/TNS ID. Separate Real/Bogus thresholds apply: <code style={{ color: '#7dd3fc' }}>DRB &ge; 0.50</code> vs legacy <code style={{ color: '#7dd3fc' }}>RB &ge; 0.30</code>.
-            </li>
-            <li>
-              <strong style={{ color: '#e2e8f0' }}>Benchmark &amp; Cost Telemetry Policy:</strong> Dollar figures are estimated at paid Flash rates ($0.00 actual spend on free tier); projections are disabled until at least <strong>n = 100</strong> measured LLM explanations are logged.
-            </li>
-          </ul>
-        </section>
+        <section style={{ ...panel, padding: '18px 20px' }}>
+              <div style={{ fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#cbd5e1' }}>{tr('Status and limitations')}</div>
+              <ul style={{ margin: '12px 0 0', paddingLeft: 20, fontSize: 13.5, lineHeight: 1.75, color: '#cbd5e1' }}>
+                {[
+                  'Upstream dependency: SkySieve AI prioritizes candidates already published by NASA JPL CNEOS Scout and ZTF / ALeRCE (sampled across 4 sky regions + a 14-day discovery window). Objects with ≥15 detections are flagged as long-lived variables rather than new transients.',
+                  'No discovery confirmation or MPC submission: it cannot confirm discoveries, prove physical reality, or submit astrometry to the Minor Planet Center (MPC).',
+                  'Catalog and known-object rule: SIMBAD and Gaia DR3 (3″) plus SkyBoT (30″) run only on stationary ZTF alerts and are marked N/A for moving Scout tracklets. SIMBAD rejects only persistent astrophysical types (stars, galaxies, AGN/QSO, CV, variables) and ignores SN*/transient types and the target’s own ZTF/TNS ID. Separate real/bogus thresholds apply: DRB ≥ 0.50 versus legacy RB ≥ 0.30.',
+                  'Benchmark and cost telemetry policy: dollar figures are estimated at paid Flash rates ($0.00 actual spend on the free tier); projections stay disabled until at least n = 100 measured LLM explanations are logged.',
+                ].map((en) => {
+                  const { lead, rest } = splitLead(tr(en))
+                  return (
+                    <li key={en}>
+                      {lead ? <strong style={{ color: '#fff' }}>{lead} </strong> : null}
+                      {rest}
+                    </li>
+                  )
+                })}
+              </ul>
+            </section>
 
             <section style={{ ...panel, padding: '18px 20px' }}>
-              <div style={{ fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#cbd5e1' }}>Data sources</div>
+              <div style={{ fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#cbd5e1' }}>{tr('Data sources')}</div>
               <div style={{ marginTop: 10, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                 {SOURCES.map((s) => (
                   <span key={s} style={{ fontSize: 12, fontWeight: 600, padding: '6px 12px', borderRadius: 999, color: '#94a3b8', border: '1px solid rgba(148, 163, 184, 0.22)', background: 'rgba(15, 23, 42, 0.5)' }}>
@@ -1575,10 +1647,10 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
                 ))}
               </div>
               <p style={{ margin: '12px 0 0', fontSize: 12, lineHeight: 1.6, color: '#64748b' }}>
-                Not affiliated with or endorsed by NASA, Caltech, ESA, CDS, IMCCE or the ZTF collaboration. Data come from their public services; all names belong to their owners.
+                {tr('Not affiliated with or endorsed by NASA, Caltech, ESA, CDS, IMCCE or the ZTF collaboration. Data come from their public services; all names belong to their owners.')}
               </p>
               <a className="ss-link" href={REPO_URL} target="_blank" rel="noreferrer" style={{ marginTop: 10, display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 13 }}>
-                Source code on GitHub <ExternalLink size={12} />
+                {tr('Source code on GitHub')} <ExternalLink size={12} />
               </a>
             </section>
           </div>
@@ -1587,9 +1659,9 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
 
       <footer style={{ borderTop: '1px solid rgba(148, 163, 184, 0.12)', padding: '16px 16px 28px' }}>
         <div style={{ maxWidth: 1320, margin: '0 auto', display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 8, fontSize: 12, color: '#64748b' }}>
-          <span>SkySieve AI · independent research prototype · results are triage hints, not confirmed discoveries</span>
+          <span>{tr('SkySieve AI · independent research prototype · results are triage hints, not confirmed discoveries')}</span>
           <a className="ss-link" href={REPO_URL} target="_blank" rel="noreferrer" style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-            Source <ExternalLink size={11} />
+            {tr('Source')} <ExternalLink size={11} />
           </a>
         </div>
       </footer>
@@ -1602,15 +1674,28 @@ function Observatory({ view, navigate }: { view: View; navigate: (r: Route) => v
 /* ---------------------------------------------------------------------------------------------- */
 
 export default function App() {
-  const [route, setRoute] = useState<Route>(() => parseRoute(typeof window !== 'undefined' ? window.location.hash : ''))
-  const [entered, setEntered] = useState(route !== 'landing')
+  const [state, setState] = useState<{ route: Route; objectId: string | null }>(() =>
+    parseHash(typeof window !== 'undefined' ? window.location.hash : ''),
+  )
+  const [entered, setEntered] = useState(state.route !== 'landing')
+  const routeRef = useRef<Route>(state.route)
+  routeRef.current = state.route
+  const scrollMemory = useRef(0)
 
   useEffect(() => {
     const onHash = () => {
-      const next = parseRoute(window.location.hash)
-      setRoute(next)
-      if (next !== 'landing') setEntered(true)
-      window.scrollTo(0, 0)
+      const next = parseHash(window.location.hash)
+      const prev = routeRef.current
+      if (prev === 'observatory' && next.route === 'object') scrollMemory.current = window.scrollY
+      setState(next)
+      if (next.route !== 'landing') setEntered(true)
+      if (prev === 'object' && next.route === 'observatory') {
+        // coming back from a dossier: return to where the list was
+        const y = scrollMemory.current
+        window.setTimeout(() => window.scrollTo(0, y), 40)
+      } else {
+        window.scrollTo(0, 0)
+      }
     }
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
@@ -1618,13 +1703,15 @@ export default function App() {
 
   useEffect(() => {
     document.title =
-      route === 'landing'
+      state.route === 'landing'
         ? 'SkySieve AI — Sift the sky'
-        : `SkySieve AI — ${route === 'observatory' ? 'Observatory' : route === 'benchmark' ? 'Benchmark' : 'About & limits'}`
-  }, [route])
+        : state.route === 'object'
+          ? `SkySieve AI — ${state.objectId ?? 'Dossier'}`
+          : `SkySieve AI — ${state.route === 'observatory' ? 'Observatory' : state.route === 'benchmark' ? 'Benchmark' : 'About & limits'}`
+  }, [state])
 
-  const navigate = useCallback((next: Route) => {
-    const target = ROUTE_HASH[next]
+  const navigate = useCallback((next: Route, id?: string) => {
+    const target = next === 'object' && id ? `#/object/${encodeURIComponent(id)}` : ROUTE_HASH[next]
     if (window.location.hash === target) {
       window.scrollTo(0, 0)
       return
@@ -1635,14 +1722,14 @@ export default function App() {
   const enter = useCallback(() => navigate('observatory'), [navigate])
 
   return (
-    <>
+    <I18nProvider>
       <GlobalStyles />
-      {route === 'landing' && <Landing onEnter={enter} />}
+      {state.route === 'landing' && <Landing onEnter={enter} />}
       {entered && (
-        <div style={{ display: route === 'landing' ? 'none' : 'block' }}>
-          <Observatory view={route === 'landing' ? 'observatory' : route} navigate={navigate} />
+        <div style={{ display: state.route === 'landing' ? 'none' : 'block' }}>
+          <Observatory view={state.route === 'landing' ? 'observatory' : state.route} objectId={state.objectId} navigate={navigate} />
         </div>
       )}
-    </>
+    </I18nProvider>
   )
 }
