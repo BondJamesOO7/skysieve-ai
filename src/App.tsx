@@ -34,7 +34,7 @@ import type { ExplainResponse, MeasuredTokenStats, ScanResponse, SkyCandidate } 
 import { ArchivalBacktestPanel } from './components/ArchivalBacktestPanel'
 import { CandidateEvidenceAside } from './components/CandidateEvidenceAside'
 import { CONSTELLATIONS, GlobalStyles, Landing, projectAitoff, SOURCES, STAGES } from './components/Landing'
-import { I18nProvider, LanguageSelect, splitLead, useI18n } from './i18n'
+import { I18nProvider, LanguageSelect, splitLead, useI18n } from './components/i18n'
 import {
   computePlus12hPosition,
   DEFAULT_OBSERVATORY,
