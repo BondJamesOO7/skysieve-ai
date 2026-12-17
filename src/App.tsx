@@ -35,6 +35,7 @@ import { ArchivalBacktestPanel } from './components/ArchivalBacktestPanel'
 import { CandidateEvidenceAside } from './components/CandidateEvidenceAside'
 import { CONSTELLATIONS, GlobalStyles, Landing, projectAitoff, SOURCES, STAGES } from './components/Landing'
 import { I18nProvider, LanguageSelect, splitLead, useI18n } from './components/i18n'
+import ObservatoryTransition from './components/ObservatoryTransition'
 import {
   computePlus12hPosition,
   DEFAULT_OBSERVATORY,
@@ -140,6 +141,19 @@ function SkyDomeCanvas({
     const target = candidates.find((c) => c.id === selectedId)
     if (target) setCenterRa(target.ra)
   }, [selectedId, candidates])
+
+  // Native, non-passive wheel listener: React's onWheel is passive, so preventDefault() there is ignored
+  // and the page scrolled together with the zoom.
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault()
+      setZoom((z) => Math.min(3.2, Math.max(1, Number((z + (e.deltaY < 0 ? 0.25 : -0.25)).toFixed(2)))))
+    }
+    canvas.addEventListener('wheel', onWheel, { passive: false })
+    return () => canvas.removeEventListener('wheel', onWheel)
+  }, [])
 
   const backgroundStars = useMemo(() => {
     const stars: Array<{ ra: number; dec: number; r: number; a: number; tint: string }> = []
@@ -465,10 +479,6 @@ function SkyDomeCanvas({
             if (hit) onSelect(hit.id)
           }
         }}
-        onWheel={(e) => {
-          e.preventDefault()
-          setZoom((z) => Math.min(3.2, Math.max(1, Number((z + (e.deltaY < 0 ? 0.25 : -0.25)).toFixed(2)))))
-        }}
         style={{ width: '100%', height: '100%', display: 'block', touchAction: 'none' }}
       />
 
@@ -522,7 +532,8 @@ function SkyDomeCanvas({
         </span>
         <button
           type="button"
-          title="Zoom In"
+          title={tr('Zoom In')}
+          aria-label={tr('Zoom In')}
           onClick={() => setZoom((z) => Math.min(3.2, Number((z + 0.35).toFixed(2))))}
           style={{ background: 'transparent', border: 'none', color: '#e2e8f0', cursor: 'pointer', display: 'flex', padding: 3 }}
         >
@@ -530,7 +541,8 @@ function SkyDomeCanvas({
         </button>
         <button
           type="button"
-          title="Zoom Out"
+          title={tr('Zoom Out')}
+          aria-label={tr('Zoom Out')}
           onClick={() => setZoom((z) => Math.max(1, Number((z - 0.35).toFixed(2))))}
           style={{ background: 'transparent', border: 'none', color: '#e2e8f0', cursor: 'pointer', display: 'flex', padding: 3 }}
         >
@@ -538,7 +550,8 @@ function SkyDomeCanvas({
         </button>
         <button
           type="button"
-          title="Reset Dome View"
+          title={tr('Reset Dome View')}
+          aria-label={tr('Reset Dome View')}
           onClick={() => {
             setZoom(1)
             setCenterRa(180)
@@ -582,8 +595,8 @@ function LightCurveChart({ candidate }: { candidate: SkyCandidate }) {
         </div>
         <div style={{ fontSize: 11, color: '#94a3b8', padding: '10px 0' }}>
           {candidate.archive === 'NASA JPL Scout'
-            ? 'No multi-band photometric light curve returned by Scout summary/ephemeris API (astrometric NEOCP tracklet).'
-            : 'No ALeRCE detection magnitudes returned for this object.'}
+            ? tr('No multi-band photometric light curve returned by Scout summary/ephemeris API (astrometric NEOCP tracklet).')
+            : tr('No ALeRCE detection magnitudes returned for this object.')}
         </div>
       </div>
     )
@@ -615,7 +628,7 @@ function LightCurveChart({ candidate }: { candidate: SkyCandidate }) {
       <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: '#94a3b8', marginBottom: 4 }}>
         <span>{tr('REAL ALeRCE ZTF LIGHT CURVE (BRIGHTER ↑)')}</span>
         <span style={{ fontFamily: 'monospace', color: '#38bdf8' }}>
-          {points.length} real dets · MJD {minMjd.toFixed(1)}–{maxMjd.toFixed(1)}
+          {tr('{n} real dets · MJD {a}–{b}', { n: points.length, a: minMjd.toFixed(1), b: maxMjd.toFixed(1) })}
         </span>
       </div>
       <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 74, display: 'block' }}>
@@ -792,6 +805,7 @@ function Observatory({ view, objectId, navigate }: { view: View; objectId: strin
   const audioCtxRef = useRef<AudioContext | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
   const benchRef = useRef<HTMLDivElement | null>(null)
+  const scanSeq = useRef(0)
   const motionAllowed = () =>
     typeof window === 'undefined' || !window.matchMedia || !window.matchMedia('(prefers-reduced-motion: reduce)').matches
   const [autoScroll, setAutoScroll] = useState(motionAllowed)
@@ -894,16 +908,21 @@ function Observatory({ view, objectId, navigate }: { view: View; objectId: strin
   }
 
   const runScan = async (targetMode: 'all' | 'nasa' | 'ztf' = mode) => {
+    // Only the most recent sweep may write its result: switching streams quickly must not let a slower, older response win.
+    const seq = ++scanSeq.current
     setLoading(true)
     setScanError(null)
     try {
       const res = await fetch(`/api/scan?mode=${targetMode}`)
+      if (seq !== scanSeq.current) return
       if (!res.ok) {
         const errText = await res.text()
-        setScanError(`Sweep failed (HTTP ${res.status}): ${errText.slice(0, 180)}`)
+        if (seq !== scanSeq.current) return
+        setScanError(tr('Sweep failed (HTTP {status}): {text}', { status: res.status, text: errText.slice(0, 180) }))
         return
       }
       const json = (await res.json()) as ScanResponse & { error?: string }
+      if (seq !== scanSeq.current) return
       if (json.ok) {
         setData(json)
         if (json.candidates.length > 0) {
@@ -911,12 +930,13 @@ function Observatory({ view, objectId, navigate }: { view: View; objectId: strin
           if (sonarEnabled) playCosmicPing(audioCtxRef, json.candidates[0].skeptic.heuristicScore, true)
         }
       } else {
-        setScanError(json.error || 'Sweep returned ok=false')
+        setScanError(json.error || tr('Sweep returned ok=false'))
       }
     } catch (err) {
-      setScanError(err instanceof Error ? err.message : 'Network or JSON error calling /api/scan')
+      if (seq !== scanSeq.current) return
+      setScanError(err instanceof Error ? err.message : tr('Network or JSON error calling /api/scan'))
     } finally {
-      setLoading(false)
+      if (seq === scanSeq.current) setLoading(false)
     }
   }
 
@@ -937,17 +957,22 @@ function Observatory({ view, objectId, navigate }: { view: View; objectId: strin
     if (view === 'benchmark') setBenchmarkVisited(true)
   }, [view])
 
-  const candidates = (data?.candidates ?? []).filter((c) => {
-    if (onlyNoCatalogMatch) {
-      return (
-        c.archive === 'ZTF / ALeRCE' &&
-        c.crossMatch.simbad.status === 'no_match' &&
-        c.crossMatch.gaia.status === 'no_match' &&
-        c.crossMatch.skybot.status !== 'match'
-      )
-    }
-    return true
-  })
+  // Memoized so the canvas render loop is not torn down and restarted on every unrelated re-render.
+  const candidates = useMemo(
+    () =>
+      (data?.candidates ?? []).filter((c) => {
+        if (onlyNoCatalogMatch) {
+          return (
+            c.archive === 'ZTF / ALeRCE' &&
+            c.crossMatch.simbad.status === 'no_match' &&
+            c.crossMatch.gaia.status === 'no_match' &&
+            c.crossMatch.skybot.status !== 'match'
+          )
+        }
+        return true
+      }),
+    [data, onlyNoCatalogMatch],
+  )
   const selected = candidates.find((c) => c.id === selectedId) ?? candidates[0] ?? null
   const objectCandidate = view === 'object' && objectId ? (data?.candidates ?? []).find((c) => c.id === objectId) ?? null : null
   const objectIndex = objectCandidate ? candidates.findIndex((c) => c.id === objectCandidate.id) : -1
@@ -1005,7 +1030,7 @@ function Observatory({ view, objectId, navigate }: { view: View; objectId: strin
             type="button"
             onClick={() => navigate('landing')}
             title={tr('Back to the start page')}
-            aria-label="SkySieve AI, back to the start page"
+            aria-label={tr('SkySieve AI, back to the start page')}
             style={{ display: 'flex', alignItems: 'center', gap: 10, background: 'transparent', color: 'inherit', padding: 0, cursor: 'pointer' }}
           >
             <div
@@ -1029,7 +1054,7 @@ function Observatory({ view, objectId, navigate }: { view: View; objectId: strin
             </span>
           </button>
 
-          <nav className="ss-tabs" aria-label="Sections">
+          <nav className="ss-tabs" aria-label={tr('Sections')}>
             {TABS.map((tab) => {
               const Icon = tab.icon
               return (
@@ -1079,7 +1104,7 @@ function Observatory({ view, objectId, navigate }: { view: View; objectId: strin
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
             <div
               role="group"
-              aria-label="Sky stream"
+              aria-label={tr('Sky stream')}
               style={{ display: 'inline-flex', gap: 2, padding: 3, borderRadius: 12, background: 'rgba(15, 23, 42, 0.8)', border: '1px solid #1e293b' }}
             >
               {(['all', 'nasa', 'ztf'] as const).map((m) => (
@@ -1176,58 +1201,59 @@ function Observatory({ view, objectId, navigate }: { view: View; objectId: strin
             <div style={{ marginTop: 6, fontSize: 11, color: '#64748b' }}>{tr(geoStatus)}</div>
           </section>
 
-        <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 12 }}>
-          <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <Database size={14} color="#38bdf8" /> <span>{tr('Candidates & Sky Spread')}</span>
-            </div>
-            <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#fff' }}>{data?.batchStats.objectsScanned ?? '—'}</div>
-            {data && (
-              <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2, fontFamily: 'monospace' }}>
-                {tr('{n} ZTF regions · ΔRA {ra}° · ΔDec {dec}°', { n: data.batchStats.skySpread.regionsQueried, ra: data.batchStats.skySpread.raSpanDeg, dec: data.batchStats.skySpread.decSpanDeg })}
+          <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 12 }}>
+            <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
+                <Database size={14} color="#38bdf8" /> <span>{tr('Candidates & Sky Spread')}</span>
               </div>
-            )}
-          </div>
-
-          <div style={{ borderRadius: 16, border: '1px solid rgba(251, 191, 36, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <AlertTriangle size={14} color="#fbbf24" /> <span>{tr('High Heuristic Priority (≥75)')}</span>
-            </div>
-            <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#fbbf24' }}>{data?.batchStats.highPriorityHeuristic ?? '—'}</div>
-            {data && (
-              <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2, fontFamily: 'monospace' }}>
-                {tr('Long-lived variables (≥15 dets): {n}', { n: data.batchStats.longLivedVariableCount })}
-              </div>
-            )}
-          </div>
-
-          <div style={{ borderRadius: 16, border: '1px solid rgba(52, 211, 153, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <Orbit size={14} color="#34d399" /> <span>{tr('ZTF With 0 Catalog/SSO Matches')}</span>
-            </div>
-            <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#34d399' }}>
-              {data?.batchStats.noCatalogMatchZtfCount ?? '—'}
-              {data && data.batchStats.crossMatchUnavailableCount > 0 && (
-                <span style={{ fontSize: 11, fontWeight: 600, color: '#fbbf24', marginLeft: 8 }}>
-                  {tr('({n} unavailable)', { n: data.batchStats.crossMatchUnavailableCount })}
-                </span>
+              <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#fff' }}>{data?.batchStats.objectsScanned ?? '—'}</div>
+              {data && (
+                <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2, fontFamily: 'monospace' }}>
+                  {tr('{n} ZTF regions · ΔRA {ra}° · ΔDec {dec}°', { n: data.batchStats.skySpread.regionsQueried, ra: data.batchStats.skySpread.raSpanDeg, dec: data.batchStats.skySpread.decSpanDeg })}
+                </div>
               )}
             </div>
-          </div>
 
-          <div style={{ borderRadius: 16, border: '1px solid rgba(147, 197, 253, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
-              <Cpu size={14} color="#93c5fd" /> <span>{tr('Est. Cost / 1k Explained (Paid Rates)')}</span>
+            <div style={{ borderRadius: 16, border: '1px solid rgba(251, 191, 36, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
+                <AlertTriangle size={14} color="#fbbf24" /> <span>{tr('High Heuristic Priority (≥75)')}</span>
+              </div>
+              <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#fbbf24' }}>{data?.batchStats.highPriorityHeuristic ?? '—'}</div>
+              {data && (
+                <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2, fontFamily: 'monospace' }}>
+                  {tr('Long-lived variables (≥15 dets): {n}', { n: data.batchStats.longLivedVariableCount })}
+                </div>
+              )}
             </div>
-            <div style={{ marginTop: 8, fontSize: 24, fontWeight: 800, color: '#93c5fd' }}>
-              {tokenStats.avgCostPer1kExplainedUsd !== null ? `$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)}` : tr('No LLM calls')}
+
+            <div style={{ borderRadius: 16, border: '1px solid rgba(52, 211, 153, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
+                <Orbit size={14} color="#34d399" /> <span>{tr('ZTF With 0 Catalog/SSO Matches')}</span>
+              </div>
+              <div style={{ marginTop: 8, fontSize: 26, fontWeight: 800, color: '#34d399' }}>
+                {data?.batchStats.noCatalogMatchZtfCount ?? '—'}
+                {data && data.batchStats.crossMatchUnavailableCount > 0 && (
+                  <span style={{ fontSize: 11, fontWeight: 600, color: '#fbbf24', marginLeft: 8 }}>
+                    {tr('({n} unavailable)', { n: data.batchStats.crossMatchUnavailableCount })}
+                  </span>
+                )}
+              </div>
             </div>
-            <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2 }}>
-             {tokenStats.objectsExplained < 100 ? tr('Preliminary (n = {n} < 100); $0.00 actual on free tier', { n: tokenStats.objectsExplained })
-               : tr('Sample n = {n} ($0.00 actual on free tier)', { n: tokenStats.objectsExplained })}
-             </div> 
-                            </div>
-                </section>
+
+            <div style={{ borderRadius: 16, border: '1px solid rgba(147, 197, 253, 0.25)', background: 'rgba(15, 23, 42, 0.68)', padding: 16 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#94a3b8' }}>
+                <Cpu size={14} color="#93c5fd" /> <span>{tr('Est. Cost / 1k Explained (Paid Rates)')}</span>
+              </div>
+              <div style={{ marginTop: 8, fontSize: 24, fontWeight: 800, color: '#93c5fd' }}>
+                {tokenStats.avgCostPer1kExplainedUsd !== null ? `$${tokenStats.avgCostPer1kExplainedUsd.toFixed(3)}` : tr('No LLM calls')}
+              </div>
+              <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2 }}>
+                {tokenStats.objectsExplained < 100
+                  ? tr('Preliminary (n = {n} < 100); $0.00 actual on free tier', { n: tokenStats.objectsExplained })
+                  : tr('Sample n = {n} ($0.00 actual on free tier)', { n: tokenStats.objectsExplained })}
+              </div>
+            </div>
+          </section>
 
           <section style={{ ...panel, border: '1px solid rgba(56, 189, 248, 0.22)', background: 'linear-gradient(90deg, rgba(12,74,110,0.28), rgba(15,23,42,0.85), rgba(30,41,90,0.28))' }}>
             <button
@@ -1300,186 +1326,185 @@ function Observatory({ view, objectId, navigate }: { view: View; objectId: strin
             )}
           </section>
 
-        <section style={{ display: 'grid', gridTemplateColumns: '1fr', gap: 20, alignItems: 'start' }}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#cbd5e1' }}>
-                <Radar size={15} color="#38bdf8" /> <span>{tr('Triaged Detections')} ({candidates.length})</span>
-                <span style={{ fontSize: 11, fontWeight: 500, letterSpacing: 0, textTransform: 'none', color: '#64748b' }}>{tr('· click one to open its dossier')}</span>
+          <section style={{ display: 'grid', gridTemplateColumns: '1fr', gap: 20, alignItems: 'start' }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#cbd5e1' }}>
+                  <Radar size={15} color="#38bdf8" /> <span>{tr('Triaged Detections')} ({candidates.length})</span>
+                  <span style={{ fontSize: 11, fontWeight: 500, letterSpacing: 0, textTransform: 'none', color: '#64748b' }}>{tr('· click one to open its dossier')}</span>
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  <button
+                    type="button"
+                    aria-pressed={autoScroll}
+                    title={autoScroll ? tr('Pause the automatic scrolling of the list') : tr('Scroll the list automatically (pauses while you hover it)')}
+                    onClick={() => setAutoScroll((v) => !v)}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      padding: '5px 10px',
+                      borderRadius: 8,
+                      fontSize: 11,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      background: autoScroll ? 'rgba(56, 189, 248, 0.18)' : '#1e293b',
+                      color: autoScroll ? '#7dd3fc' : '#94a3b8',
+                      border: '1px solid rgba(148, 163, 184, 0.25)',
+                    }}
+                  >
+                    {autoScroll ? <Pause size={12} /> : <Play size={12} />} <span>{tr('Auto-scroll')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOnlyNoCatalogMatch((v) => !v)}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      padding: '5px 10px',
+                      borderRadius: 8,
+                      fontSize: 11,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      background: onlyNoCatalogMatch ? 'rgba(16, 185, 129, 0.2)' : '#1e293b',
+                      color: onlyNoCatalogMatch ? '#34d399' : '#94a3b8',
+                      border: '1px solid rgba(148, 163, 184, 0.25)',
+                    }}
+                  >
+                    <Filter size={12} /> <span>{tr('ZTF 0 Catalog/SSO Matches Only')}</span>
+                  </button>
+                </div>
               </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-              <button
-                type="button"
-                aria-pressed={autoScroll}
-                title={autoScroll ? 'Pause the automatic scrolling of the list' : 'Scroll the list automatically (pauses while you hover it)'}
-                onClick={() => setAutoScroll((v) => !v)}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  padding: '5px 10px',
-                  borderRadius: 8,
-                  fontSize: 11,
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  background: autoScroll ? 'rgba(56, 189, 248, 0.18)' : '#1e293b',
-                  color: autoScroll ? '#7dd3fc' : '#94a3b8',
-                  border: '1px solid rgba(148, 163, 184, 0.25)',
-                }}
-              >
-                {autoScroll ? <Pause size={12} /> : <Play size={12} />} <span>{tr('Auto-scroll')}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setOnlyNoCatalogMatch((v) => !v)}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  padding: '5px 10px',
-                  borderRadius: 8,
-                  fontSize: 11,
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  background: onlyNoCatalogMatch ? 'rgba(16, 185, 129, 0.2)' : '#1e293b',
-                  color: onlyNoCatalogMatch ? '#34d399' : '#94a3b8',
-                  border: '1px solid rgba(148, 163, 184, 0.25)',
-                }}
-              >
-                <Filter size={12} /> <span>{tr('ZTF 0 Catalog/SSO Matches Only')}</span>
-              </button>
-              </div>
-            </div>
 
-            {loading || (!data && !scanError) ? (
-              <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15,23,42,0.5)', padding: 48, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
-                <Loader2 size={18} style={{ display: 'inline', marginRight: 8 }} /> {tr('Querying Scout, Multi-Region ALeRCE, SIMBAD, Gaia DR3 & SkyBoT...')}
-              </div>
-            ) : candidates.length === 0 ? (
-              <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15,23,42,0.5)', padding: 32, textAlign: 'center', color: '#94a3b8', fontSize: 12 }}>
-                {scanError ? tr('No candidates loaded due to API error above.') : tr('No candidates match the current filter.')}
-              </div>
-            ) : (
-              <div
-                ref={listRef}
-                data-ss="candidate-list"
-                style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 380px), 1fr))', gap: 10, alignContent: 'start', maxHeight: 700, overflowY: 'auto', paddingRight: 4 }}
-              >
-                {candidates.map((item) => {
-                  const active = selected?.id === item.id
-                  const isCopied = copiedCoordId === item.id
-                  const simStatus = item.crossMatch.simbad.status
-                  const gaiaStatus = item.crossMatch.gaia.status
-                  const skyStatus = item.crossMatch.skybot.status
-                  const faintWarning = item.apparentMagnitude !== null && item.apparentMagnitude > 22
-                  return (
-                    <div
-                      key={item.id}
-                      onClick={() => handleSelectCandidate(item, true)}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') handleSelectCandidate(item, true)
-                      }}
-                      style={{
-                        width: '100%',
-                        textAlign: 'left',
-                        borderRadius: 14,
-                        padding: 14,
-                        cursor: 'pointer',
-                        background: active ? 'rgba(14, 165, 233, 0.14)' : 'rgba(15, 23, 42, 0.62)',
-                        border: active ? '1px solid rgba(56, 189, 248, 0.65)' : '1px solid #1e293b',
-                      }}
-                    >
-                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-                          <span style={{ fontFamily: 'monospace', fontSize: 14, fontWeight: 800, color: '#fff' }}>{item.id}</span>
-                          <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 7px', borderRadius: 6, background: '#1e293b', color: '#cbd5e1' }}>{item.archive}</span>
-                          <span
-                            style={{
-                              fontSize: 10,
-                              fontWeight: 800,
-                              padding: '2px 7px',
-                              borderRadius: 6,
-                              background: item.skeptic.priority === 'HIGH' ? 'rgba(245, 158, 11, 0.2)' : 'rgba(56, 189, 248, 0.16)',
-                              color: item.skeptic.priority === 'HIGH' ? '#fbbf24' : '#38bdf8',
-                            }}
-                          >
-                            Heuristic {item.skeptic.heuristicScore}/100
-                          </span>
-                          {item.skeptic.isLongLivedVariable && (
-                            <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 6px', borderRadius: 6, background: 'rgba(168, 85, 247, 0.2)', color: '#d8b4fe' }}>
-                              {tr('Long-lived variable, not a new transient')}
+              {loading || (!data && !scanError) ? (
+                <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15,23,42,0.5)', padding: 48, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
+                  <Loader2 size={18} className="ss-spin" style={{ display: 'inline', marginRight: 8 }} /> {tr('Querying Scout, Multi-Region ALeRCE, SIMBAD, Gaia DR3 & SkyBoT...')}
+                </div>
+              ) : candidates.length === 0 ? (
+                <div style={{ borderRadius: 16, border: '1px solid #1e293b', background: 'rgba(15,23,42,0.5)', padding: 32, textAlign: 'center', color: '#94a3b8', fontSize: 12 }}>
+                  {scanError ? tr('No candidates loaded due to API error above.') : tr('No candidates match the current filter.')}
+                </div>
+              ) : (
+                <div
+                  ref={listRef}
+                  data-ss="candidate-list"
+                  style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 380px), 1fr))', gap: 10, alignContent: 'start', maxHeight: 700, overflowY: 'auto', paddingRight: 4 }}
+                >
+                  {candidates.map((item) => {
+                    const active = selected?.id === item.id
+                    const isCopied = copiedCoordId === item.id
+                    const simStatus = item.crossMatch.simbad.status
+                    const gaiaStatus = item.crossMatch.gaia.status
+                    const skyStatus = item.crossMatch.skybot.status
+                    const faintWarning = item.apparentMagnitude !== null && item.apparentMagnitude > 22
+                    return (
+                      <div
+                        key={item.id}
+                        onClick={() => handleSelectCandidate(item, true)}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') handleSelectCandidate(item, true)
+                        }}
+                        style={{
+                          width: '100%',
+                          textAlign: 'left',
+                          borderRadius: 14,
+                          padding: 14,
+                          cursor: 'pointer',
+                          background: active ? 'rgba(14, 165, 233, 0.14)' : 'rgba(15, 23, 42, 0.62)',
+                          border: active ? '1px solid rgba(56, 189, 248, 0.65)' : '1px solid #1e293b',
+                        }}
+                      >
+                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                            <span style={{ fontFamily: 'monospace', fontSize: 14, fontWeight: 800, color: '#fff' }}>{item.id}</span>
+                            <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 7px', borderRadius: 6, background: '#1e293b', color: '#cbd5e1' }}>{item.archive}</span>
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 800,
+                                padding: '2px 7px',
+                                borderRadius: 6,
+                                background: item.skeptic.priority === 'HIGH' ? 'rgba(245, 158, 11, 0.2)' : 'rgba(56, 189, 248, 0.16)',
+                                color: item.skeptic.priority === 'HIGH' ? '#fbbf24' : '#38bdf8',
+                              }}
+                            >
+                              {tr('Heuristic {n}/100', { n: item.skeptic.heuristicScore })}
                             </span>
-                          )}
-                          {faintWarning && (
-                            <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 6px', borderRadius: 6, background: 'rgba(244, 63, 94, 0.18)', color: '#fda4af' }}>
-                              {tr('V > 22 (faint/faded)')}
+                            {item.skeptic.isLongLivedVariable && (
+                              <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 6px', borderRadius: 6, background: 'rgba(168, 85, 247, 0.2)', color: '#d8b4fe' }}>
+                                {tr('Long-lived variable, not a new transient')}
+                              </span>
+                            )}
+                            {faintWarning && (
+                              <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 6px', borderRadius: 6, background: 'rgba(244, 63, 94, 0.18)', color: '#fda4af' }}>
+                                {tr('V > 22 (faint/faded)')}
+                              </span>
+                            )}
+                          </div>
+                          <span style={{ fontFamily: 'monospace', fontSize: 11, color: '#94a3b8' }}>
+                            RA {item.ra}° · Dec {item.dec}°
+                          </span>
+                        </div>
+
+                        <div style={{ marginTop: 8, fontSize: 12, color: '#cbd5e1', lineHeight: 1.45 }}>
+                          {item.archive === 'NASA JPL Scout' ? (
+                            <span>
+                              NEOCP unconfirmed tracklet · {item.detections} obs · H={item.absoluteMagnitudeH ?? 'n/a'} · Vmag={item.apparentMagnitude ?? 'n/a'} · NEO score{' '}
+                              {item.scoutMetrics?.neoScore ?? 'n/a'}% · {item.motion.posRateArcsecMin ?? 'n/a'}″/min
+                            </span>
+                          ) : (
+                            <span>
+                              ZTF {item.ztfMetrics?.rfClass ?? 'alert'} (RF {item.ztfMetrics?.rfProb !== null && item.ztfMetrics?.rfProb !== undefined ? `${Math.round(item.ztfMetrics.rfProb * 100)}%` : 'n/a'}) ·{' '}
+                              {item.detections} dets · {item.apparentMagnitudeBand ?? 'mag'}={item.apparentMagnitude ?? 'n/a'} · {item.skeptic.rbFieldUsed}{' '}
+                              {(item.skeptic.rbFieldUsed === 'DRB' ? item.ztfMetrics?.medianDrb : item.ztfMetrics?.medianRb)?.toFixed(2) ?? 'n/a'}
                             </span>
                           )}
                         </div>
-                        <span style={{ fontFamily: 'monospace', fontSize: 11, color: '#94a3b8' }}>
-                          RA {item.ra}° · Dec {item.dec}°
-                        </span>
-                      </div>
 
-                      <div style={{ marginTop: 8, fontSize: 12, color: '#cbd5e1', lineHeight: 1.45 }}>
-                        {item.archive === 'NASA JPL Scout' ? (
-                          <span>
-                            NEOCP unconfirmed tracklet · {item.detections} obs · H={item.absoluteMagnitudeH ?? 'n/a'} · Vmag={item.apparentMagnitude ?? 'n/a'} · NEO score{' '}
-                            {item.scoutMetrics?.neoScore ?? 'n/a'}% · {item.motion.posRateArcsecMin ?? 'n/a'}″/min
+                        <div style={{ marginTop: 6, fontSize: 10, fontFamily: 'monospace', color: '#7dd3fc' }}>
+                          {item.archive === 'NASA JPL Scout'
+                            ? `Star catalogs: N/A (fast mover) · Rules: ${item.skeptic.passedCount}P/${item.skeptic.flaggedCount}F/${item.skeptic.notRunCount}NR/${item.skeptic.notApplicableCount}N/A`
+                            : `SIMBAD: ${simStatus} · Gaia: ${gaiaStatus} · SkyBoT: ${skyStatus} · MPC ssdistnr: ${item.ztfMetrics?.ssDistArcsec !== null && item.ztfMetrics?.ssDistArcsec !== undefined ? `${item.ztfMetrics.ssDistArcsec}"` : 'none'} · Rules: ${item.skeptic.passedCount}P/${item.skeptic.flaggedCount}F/${item.skeptic.notRunCount}NR`}
+                        </div>
+
+                        <div style={{ marginTop: 10, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void copyCoordinates(item)
+                            }}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              padding: '5px 9px',
+                              borderRadius: 7,
+                              fontSize: 10,
+                              fontWeight: 700,
+                              cursor: 'pointer',
+                              background: isCopied ? 'rgba(56, 189, 248, 0.2)' : '#1e293b',
+                              color: isCopied ? '#7dd3fc' : '#cbd5e1',
+                              border: '1px solid #334155',
+                            }}
+                          >
+                            {isCopied ? <Check size={11} /> : <Copy size={11} />}
+                            <span>{isCopied ? tr('Copied RA/Dec') : tr('Copy Coordinates')}</span>
+                          </button>
+                          <span style={{ marginInlineStart: 'auto', display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, fontWeight: 700, color: '#7dd3fc' }}>
+                            {tr('Open dossier')} <ArrowRight size={12} className="ss-flip" />
                           </span>
-                        ) : (
-                          <span>
-                            ZTF {item.ztfMetrics?.rfClass ?? 'alert'} (RF {item.ztfMetrics?.rfProb !== null && item.ztfMetrics?.rfProb !== undefined ? `${Math.round(item.ztfMetrics.rfProb * 100)}%` : 'n/a'}) ·{' '}
-                            {item.detections} dets · {item.apparentMagnitudeBand ?? 'mag'}={item.apparentMagnitude ?? 'n/a'} · {item.skeptic.rbFieldUsed}{' '}
-                            {(item.skeptic.rbFieldUsed === 'DRB' ? item.ztfMetrics?.medianDrb : item.ztfMetrics?.medianRb)?.toFixed(2) ?? 'n/a'}
-                          </span>
-                        )}
+                        </div>
                       </div>
-
-                      <div style={{ marginTop: 6, fontSize: 10, fontFamily: 'monospace', color: '#7dd3fc' }}>
-                        {item.archive === 'NASA JPL Scout'
-                          ? `Star catalogs: N/A (fast mover) · Rules: ${item.skeptic.passedCount}P/${item.skeptic.flaggedCount}F/${item.skeptic.notRunCount}NR/${item.skeptic.notApplicableCount}N/A`
-                          : `SIMBAD: ${simStatus} · Gaia: ${gaiaStatus} · SkyBoT: ${skyStatus} · MPC ssdistnr: ${item.ztfMetrics?.ssDistArcsec !== null && item.ztfMetrics?.ssDistArcsec !== undefined ? `${item.ztfMetrics.ssDistArcsec}"` : 'none'} · Rules: ${item.skeptic.passedCount}P/${item.skeptic.flaggedCount}F/${item.skeptic.notRunCount}NR`}
-                      </div>
-
-                      <div style={{ marginTop: 10, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            void copyCoordinates(item)
-                          }}
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 4,
-                            padding: '5px 9px',
-                            borderRadius: 7,
-                            fontSize: 10,
-                            fontWeight: 700,
-                            cursor: 'pointer',
-                            background: isCopied ? 'rgba(56, 189, 248, 0.2)' : '#1e293b',
-                            color: isCopied ? '#7dd3fc' : '#cbd5e1',
-                            border: '1px solid #334155',
-                          }}
-                        >
-                          {isCopied ? <Check size={11} /> : <Copy size={11} />}
-                          <span>{isCopied ? tr('Copied RA/Dec') : tr('Copy Coordinates')}</span>
-                        </button>
-                        <span style={{ marginInlineStart: 'auto', display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, fontWeight: 700, color: '#7dd3fc' }}>
-                          {tr('Open dossier')} <ArrowRight size={12} className="ss-flip" />
-                        </span>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-          </div>
-
-        </section>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          </section>
         </div>
 
         {/* ---------------- Object (dossier) page: only the data of the chosen detection ---------------- */}
@@ -1495,7 +1520,7 @@ function Observatory({ view, objectId, navigate }: { view: View; objectId: strin
                     type="button"
                     className="ss-btn ss-btn-ghost"
                     disabled={!prevCandidate}
-                    aria-label="Previous detection"
+                    aria-label={tr('Previous detection')}
                     onClick={() => prevCandidate && handleSelectCandidate(prevCandidate)}
                     style={{ padding: '8px 12px', fontSize: 12, opacity: prevCandidate ? 1 : 0.4, cursor: prevCandidate ? 'pointer' : 'default' }}
                   >
@@ -1508,7 +1533,7 @@ function Observatory({ view, objectId, navigate }: { view: View; objectId: strin
                     type="button"
                     className="ss-btn ss-btn-ghost"
                     disabled={!nextCandidate}
-                    aria-label="Next detection"
+                    aria-label={tr('Next detection')}
                     onClick={() => nextCandidate && handleSelectCandidate(nextCandidate)}
                     style={{ padding: '8px 12px', fontSize: 12, opacity: nextCandidate ? 1 : 0.4, cursor: nextCandidate ? 'pointer' : 'default' }}
                   >
@@ -1565,7 +1590,7 @@ function Observatory({ view, objectId, navigate }: { view: View; objectId: strin
               <button
                 type="button"
                 aria-pressed={benchAutoScroll}
-                title={benchAutoScroll ? 'Pause the automatic scrolling of the results table' : 'Scroll the results table automatically (pauses while you hover it)'}
+                title={benchAutoScroll ? tr('Pause the automatic scrolling of the results table') : tr('Scroll the results table automatically (pauses while you hover it)')}
                 onClick={() => setBenchAutoScroll((v) => !v)}
                 style={{
                   display: 'inline-flex',
@@ -1606,7 +1631,7 @@ function Observatory({ view, objectId, navigate }: { view: View; objectId: strin
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#7dd3fc', fontSize: 13, fontWeight: 800 }}>
                         <Icon size={15} />
                         <span>
-                          {i + 1} · {s.title}
+                          {i + 1} · {tr(s.title)}
                         </span>
                       </div>
                       <p style={{ margin: '8px 0 0', fontSize: 12.5, lineHeight: 1.6, color: '#94a3b8' }}>{tr(s.text)}</p>
@@ -1617,7 +1642,7 @@ function Observatory({ view, objectId, navigate }: { view: View; objectId: strin
               </div>
             </section>
 
-        <section style={{ ...panel, padding: '18px 20px' }}>
+            <section style={{ ...panel, padding: '18px 20px' }}>
               <div style={{ fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#cbd5e1' }}>{tr('Status and limitations')}</div>
               <ul style={{ margin: '12px 0 0', paddingLeft: 20, fontSize: 13.5, lineHeight: 1.75, color: '#cbd5e1' }}>
                 {[
@@ -1678,6 +1703,7 @@ export default function App() {
     parseHash(typeof window !== 'undefined' ? window.location.hash : ''),
   )
   const [entered, setEntered] = useState(state.route !== 'landing')
+  const [transitioning, setTransitioning] = useState(false)
   const routeRef = useRef<Route>(state.route)
   routeRef.current = state.route
   const scrollMemory = useRef(0)
@@ -1719,7 +1745,10 @@ export default function App() {
     window.location.hash = target
   }, [])
 
-  const enter = useCallback(() => navigate('observatory'), [navigate])
+  // "Enter" on the landing page plays the transition; the route changes underneath once the overlay is opaque.
+  const enter = useCallback(() => setTransitioning(true), [])
+  const onCovered = useCallback(() => navigate('observatory'), [navigate])
+  const onTransitionDone = useCallback(() => setTransitioning(false), [])
 
   return (
     <I18nProvider>
@@ -1730,6 +1759,7 @@ export default function App() {
           <Observatory view={state.route === 'landing' ? 'observatory' : state.route} objectId={state.objectId} navigate={navigate} />
         </div>
       )}
+      {transitioning && <ObservatoryTransition onCovered={onCovered} onDone={onTransitionDone} />}
     </I18nProvider>
   )
 }
