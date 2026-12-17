@@ -85,6 +85,15 @@ html { scroll-behavior: smooth; }
 .ss-spin { animation: ssSpin 1s linear infinite; }
 [dir='rtl'] .ss-flip { transform: scaleX(-1); }
 
+/* hero sphere frame: wide on desktop, squarer on small screens so the sphere keeps its size */
+.ss-hero-globe { width: 100%; aspect-ratio: 1.9 / 1; max-height: 640px; }
+@media (max-width: 900px) { .ss-hero-globe { aspect-ratio: 1.6 / 1; } }
+@media (max-width: 560px) { .ss-hero-globe { aspect-ratio: 1 / 1; } }
+
+/* second section: gentle arrival */
+.ss-reveal { opacity: 0; transform: translateY(16px); }
+.ss-reveal.is-in { opacity: 1; transform: none; transition: opacity 1s cubic-bezier(.2, .7, .2, 1), transform 1s cubic-bezier(.2, .7, .2, 1); }
+
 .ss-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
 .ss-tabs { display: flex; gap: 4px; }
 @media (max-width: 760px) {
@@ -101,6 +110,7 @@ html { scroll-behavior: smooth; }
   .ss-fade-up, .ss-fade-in { animation: none; opacity: 1; }
   .ss-bob, .ss-spin { animation: none; }
   .ss-btn, .ss-card, .ss-tab { transition: none; }
+  .ss-reveal, .ss-reveal.is-in { opacity: 1; transform: none; transition: none; }
 }
 `
 
@@ -156,9 +166,10 @@ function useCanvasLoop(
 
     const frame = (now: number, tOverride?: number) => {
       const dpr = Math.min(2, window.devicePixelRatio || 1)
-      const rect = canvas.getBoundingClientRect()
-      const w = Math.max(240, Math.floor(rect.width))
-      const h = Math.max(120, Math.floor(rect.height))
+      // Layout size (clientWidth/Height), NOT getBoundingClientRect: the latter changes with CSS transforms
+      // (the hero recedes with scale() while scrolling) and would resize the canvas on every frame.
+      const w = Math.max(240, canvas.clientWidth)
+      const h = Math.max(120, canvas.clientHeight)
       if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
         canvas.width = Math.floor(w * dpr)
         canvas.height = Math.floor(h * dpr)
@@ -215,246 +226,551 @@ function useCanvasLoop(
 }
 
 /* ------------------------------------------------------------------ */
-/* Hero: the all-sky ellipse (illustrative sources, drifting sky)       */
+/* Hero: the celestial sphere (orthographic view, slow sidereal spin)   */
 /* ------------------------------------------------------------------ */
 
-type HeroStar = { ra: number; dec: number; r: number; a: number; phase: number; speed: number; tint: string }
+const D2R = Math.PI / 180
+const TAU = Math.PI * 2
+const SPIN_DEG_PER_S = 1.4 // one full turn in ~4 min 17 s
+const SPIN_RAMP_S = 3 // speed eases in, so the sphere never "starts" abruptly
+const SPIN0_DEG = -180 // initial orientation: Orion / Taurus near the centre
+const SWEEP_DEG_PER_S = 7 // one scan meridian, one turn in ~51 s
+const TILT = 24 * D2R // the north celestial pole leans toward the viewer
+const ROLL = -11 * D2R // slight lean of the axis, like a mounted globe
+const CA = Math.cos(TILT)
+const SA = Math.sin(TILT)
+const CB = Math.cos(ROLL)
+const SB = Math.sin(ROLL)
+const MERIDIAN_PTS = 31
+const MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+const TINTS = ['#ffffff', '#bae6fd', '#fde68a', '#e2e8f0', '#93c5fd']
+const TINT_WEIGHTS = [0.3, 0.25, 0.14, 0.21, 0.1]
+
 type HeroSource = { ra: number; dec: number; kind: 'high' | 'scout' | 'ztf' }
 
-function HeroSky({ reduced }: { reduced: boolean }) {
+const HERO_SOURCES: HeroSource[] = [
+  { ra: 216, dec: 16, kind: 'high' },
+  { ra: 88, dec: -2, kind: 'high' },
+  { ra: 152, dec: 7, kind: 'ztf' },
+  { ra: 52, dec: -33, kind: 'scout' },
+  { ra: 262, dec: -24, kind: 'ztf' },
+  { ra: 304, dec: 41, kind: 'scout' },
+  { ra: 12, dec: 28, kind: 'ztf' },
+  { ra: 126, dec: -48, kind: 'high' },
+  { ra: 340, dec: -14, kind: 'ztf' },
+  { ra: 190, dec: 52, kind: 'scout' },
+]
+
+/** Equatorial (ICRS) unit vector from RA/Dec in degrees. */
+function eqVec(raDeg: number, decDeg: number): [number, number, number] {
+  const ra = raDeg * D2R
+  const dec = decDeg * D2R
+  const cd = Math.cos(dec)
+  return [cd * Math.cos(ra), cd * Math.sin(ra), Math.sin(dec)]
+}
+
+/** Galactic (l, b) in degrees to an equatorial unit vector (standard J2000 rotation). */
+function galVec(lDeg: number, bDeg: number): [number, number, number] {
+  const l = lDeg * D2R
+  const b = bDeg * D2R
+  const gx = Math.cos(b) * Math.cos(l)
+  const gy = Math.cos(b) * Math.sin(l)
+  const gz = Math.sin(b)
+  return [
+    -0.0548755604 * gx + 0.4941094279 * gy - 0.867666149 * gz,
+    -0.8734370902 * gx - 0.44482963 * gy - 0.1980763734 * gz,
+    -0.4838350155 * gx + 0.7469822445 * gy + 0.4559837762 * gz,
+  ]
+}
+
+function makeCurve(n: number, f: (i: number) => [number, number, number]) {
+  const a = new Float32Array(n * 3)
+  for (let i = 0; i < n; i++) {
+    const v = f(i)
+    a[i * 3] = v[0]
+    a[i * 3 + 1] = v[1]
+    a[i * 3 + 2] = v[2]
+  }
+  return a
+}
+
+/** Background stars: realistic magnitude counts (many faint, few bright), concentrated toward the galactic plane. */
+function buildStars(count: number) {
+  const rand = mulberry32(7919)
+  const lo = Math.pow(10, 0.5 * 1.2)
+  const hi = Math.pow(10, 0.5 * 6.4)
+  const list: Array<{ v: [number, number, number]; r: number; a: number; tint: number }> = []
+  for (let i = 0; i < count; i++) {
+    let v: [number, number, number]
+    if (i % 100 < 42) {
+      const g = rand() + rand() + rand() + rand() - 2
+      v = galVec(rand() * 360, g * 17)
+    } else {
+      const z = rand() * 2 - 1
+      const ph = rand() * TAU
+      const sr = Math.sqrt(1 - z * z)
+      v = [sr * Math.cos(ph), sr * Math.sin(ph), z]
+    }
+    const m = Math.log10(lo + rand() * (hi - lo)) / 0.5
+    const r = Math.max(0.5, Math.min(1.6, 0.5 + (6.6 - m) * 0.2))
+    const a = Math.min(0.95, 0.3 + 0.65 * Math.pow((6.6 - m) / 5.4, 1.5))
+    const pick = rand()
+    let acc = 0
+    let tint = 0
+    for (let k = 0; k < TINT_WEIGHTS.length; k++) {
+      acc += TINT_WEIGHTS[k]
+      if (pick <= acc) {
+        tint = k
+        break
+      }
+    }
+    list.push({ v, r, a, tint })
+  }
+  list.sort((p, q) => p.tint - q.tint)
+  const xyz = new Float32Array(count * 3)
+  const r = new Float32Array(count)
+  const a = new Float32Array(count)
+  const counts = new Array<number>(TINTS.length).fill(0)
+  list.forEach((s, i) => {
+    xyz[i * 3] = s.v[0]
+    xyz[i * 3 + 1] = s.v[1]
+    xyz[i * 3 + 2] = s.v[2]
+    r[i] = s.r
+    a[i] = s.a
+    counts[s.tint] += 1
+  })
+  const tintStart = [0]
+  for (let k = 0; k < TINTS.length; k++) tintStart.push(tintStart[k] + counts[k])
+  return { xyz, r, a, tintStart }
+}
+
+function buildSphereGeometry() {
+  const meridian = (raDeg: number) => makeCurve(MERIDIAN_PTS, (i) => eqVec(raDeg, -90 + i * 6))
+  const parallel = (decDeg: number) => makeCurve(73, (i) => eqVec(i * 5, decDeg))
+  const grat: Float32Array[] = []
+  for (let ra = 0; ra < 360; ra += 30) grat.push(meridian(ra))
+  for (const d of [-60, -30, 30, 60]) grat.push(parallel(d))
+  const eps = 23.4393 * D2R
+  return {
+    grat,
+    equator: parallel(0),
+    ecliptic: makeCurve(73, (i) => {
+      const l = i * 5 * D2R
+      return [Math.cos(l), Math.sin(l) * Math.cos(eps), Math.sin(l) * Math.sin(eps)]
+    }),
+    galactic: makeCurve(73, (i) => galVec(i * 5, 0)),
+    meridian0: meridian(0),
+    cons: CONSTELLATIONS.map((c) => ({
+      name: c.name,
+      v: makeCurve(c.stars.length, (i) => eqVec(c.stars[i][0], c.stars[i][1])),
+    })),
+    sources: makeCurve(HERO_SOURCES.length, (i) => eqVec(HERO_SOURCES[i].ra, HERO_SOURCES[i].dec)),
+    hourMarks: makeCurve(6, (i) => eqVec(i * 60, 0)),
+    stars: buildStars(760),
+  }
+}
+
+/** Adds the visible (front) or hidden (back) parts of a curve to the current path, splitting exactly at the limb. */
+function traceCurve(
+  ctx: CanvasRenderingContext2D,
+  curve: Float32Array,
+  m: Float64Array,
+  cx: number,
+  cy: number,
+  R: number,
+  front: boolean,
+) {
+  const n = curve.length / 3
+  let pen = false
+  let ax = 0
+  let ay = 0
+  let az = 0
+  for (let i = 0; i < n; i++) {
+    const x = curve[i * 3]
+    const y = curve[i * 3 + 1]
+    const z = curve[i * 3 + 2]
+    const bx = cx + R * (m[0] * x + m[1] * y + m[2] * z)
+    const by = cy - R * (m[3] * x + m[4] * y + m[5] * z)
+    const bz = m[6] * x + m[7] * y + m[8] * z
+    const inB = front ? bz >= 0 : bz < 0
+    if (i > 0) {
+      const inA = front ? az >= 0 : az < 0
+      if (inA && inB) {
+        if (!pen) {
+          ctx.moveTo(ax, ay)
+          pen = true
+        }
+        ctx.lineTo(bx, by)
+      } else if (inA && !inB) {
+        const k = az / (az - bz)
+        if (!pen) ctx.moveTo(ax, ay)
+        ctx.lineTo(ax + k * (bx - ax), ay + k * (by - ay))
+        pen = false
+      } else if (!inA && inB) {
+        const k = az / (az - bz)
+        ctx.moveTo(ax + k * (bx - ax), ay + k * (by - ay))
+        ctx.lineTo(bx, by)
+        pen = true
+      } else {
+        pen = false
+      }
+    }
+    ax = bx
+    ay = by
+    az = bz
+  }
+}
+
+function strokeCurves(
+  ctx: CanvasRenderingContext2D,
+  curves: Float32Array[],
+  m: Float64Array,
+  cx: number,
+  cy: number,
+  R: number,
+  front: boolean,
+) {
+  ctx.beginPath()
+  for (let i = 0; i < curves.length; i++) traceCurve(ctx, curves[i], m, cx, cy, R, front)
+  ctx.stroke()
+}
+
+/** Seconds of "sphere time": the spin speed eases in over SPIN_RAMP_S, then stays constant. */
+function spinPhase(t: number) {
+  if (t >= SPIN_RAMP_S) return t - SPIN_RAMP_S / 2
+  const u = t / SPIN_RAMP_S
+  return SPIN_RAMP_S * (u * u * u - (u * u * u * u) / 2)
+}
+
+const pad2 = (n: number) => String(n).padStart(2, '0')
+
+function HeroSky({ reduced, recede }: { reduced: boolean; recede: { current: number } }) {
   const { t } = useI18n()
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
-
-  const stars = useMemo<HeroStar[]>(() => {
-    const rand = mulberry32(7919)
-    const tints = ['#ffffff', '#bae6fd', '#fde68a', '#e2e8f0', '#93c5fd']
-    const out: HeroStar[] = []
-    for (let i = 0; i < 760; i++) {
-      out.push({
-        ra: rand() * 360,
-        dec: Math.asin(rand() * 2 - 1) * (180 / Math.PI),
-        r: rand() < 0.12 ? 1.7 : rand() < 0.4 ? 1.1 : 0.7,
-        a: 0.25 + rand() * 0.7,
-        phase: rand() * Math.PI * 2,
-        speed: 0.6 + rand() * 2.2,
-        tint: tints[i % tints.length],
-      })
-    }
-    return out
-  }, [])
-
-  const sources = useMemo<HeroSource[]>(
-    () => [
-      { ra: 216, dec: 16, kind: 'high' },
-      { ra: 88, dec: -2, kind: 'high' },
-      { ra: 152, dec: 7, kind: 'ztf' },
-      { ra: 52, dec: -33, kind: 'scout' },
-      { ra: 262, dec: -24, kind: 'ztf' },
-      { ra: 304, dec: 41, kind: 'scout' },
-      { ra: 12, dec: 28, kind: 'ztf' },
-      { ra: 126, dec: -48, kind: 'high' },
-      { ra: 340, dec: -14, kind: 'ztf' },
-      { ra: 190, dec: 52, kind: 'scout' },
-    ],
-    [],
-  )
+  const geo = useMemo(buildSphereGeometry, [])
+  const mat = useRef(new Float64Array(9))
+  const sweepBuf = useRef(new Float32Array(MERIDIAN_PTS * 3))
+  const gradCache = useRef<{ key: string; sphere: CanvasGradient; halo: CanvasGradient } | null>(null)
+  const legend = { eq: t('Celestial equator'), ecl: t('Ecliptic'), gal: t('Galactic plane') }
 
   useCanvasLoop(
     canvasRef,
-    (ctx, w, h, t) => {
+    (ctx, w, h, time) => {
+      const fade = 1 - recede.current // annotations fade as the camera pulls back
       ctx.clearRect(0, 0, w, h)
-      const cx = w * 0.5
-      const cy = h * 0.5
-      const rx = w * 0.455
-      const ry = h * 0.43
-      const centerRa = (180 + t * 3.2) % 360
+      const R = Math.min(w, h) * 0.47
+      const cx = w / 2
+      const cy = h / 2
       const wide = w >= 620
+      const showNotes = (w - 2 * R) / 2 >= 150
 
-      // glow + outline
-      ctx.save()
+      // orientation: sidereal spin about the celestial pole, then tilt + roll of the axis
+      const spinDeg = SPIN0_DEG + spinPhase(time) * SPIN_DEG_PER_S
+      const th = spinDeg * D2R
+      const c = Math.cos(th)
+      const s = Math.sin(th)
+      const m = mat.current
+      m[0] = CB * c - SB * SA * s
+      m[1] = -CB * s - SB * SA * c
+      m[2] = -SB * CA
+      m[3] = SB * c + CB * SA * s
+      m[4] = -SB * s + CB * SA * c
+      m[5] = CB * CA
+      m[6] = -CA * s
+      m[7] = -CA * c
+      m[8] = SA
+
+      // cached gradients
+      const key = `${cx}|${cy}|${R}`
+      let g = gradCache.current
+      if (!g || g.key !== key) {
+        const sphere = ctx.createRadialGradient(cx - R * 0.22, cy - R * 0.3, R * 0.04, cx, cy, R)
+        sphere.addColorStop(0, '#12285a')
+        sphere.addColorStop(0.55, '#07102a')
+        sphere.addColorStop(1, '#030612')
+        const halo = ctx.createRadialGradient(cx, cy, R * 0.97, cx, cy, R * 1.22)
+        halo.addColorStop(0, 'rgba(56, 189, 248, 0.13)')
+        halo.addColorStop(1, 'rgba(56, 189, 248, 0)')
+        g = { key, sphere, halo }
+        gradCache.current = g
+      }
+
+      // faint rim light, then the sphere body
+      ctx.fillStyle = g.halo
       ctx.beginPath()
-      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2)
-      ctx.shadowColor = 'rgba(56, 189, 248, 0.55)'
-      ctx.shadowBlur = 34
-      ctx.strokeStyle = 'rgba(125, 211, 252, 0.5)'
-      ctx.lineWidth = 1.4
-      ctx.stroke()
-      ctx.restore()
+      ctx.arc(cx, cy, R * 1.22, 0, TAU)
+      ctx.fill()
+      ctx.fillStyle = g.sphere
+      ctx.beginPath()
+      ctx.arc(cx, cy, R, 0, TAU)
+      ctx.fill()
 
       ctx.save()
-      ctx.beginPath()
-      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2)
       ctx.clip()
 
-      const dome = ctx.createRadialGradient(cx, cy * 0.8, 10, cx, cy, rx)
-      dome.addColorStop(0, '#12285a')
-      dome.addColorStop(0.55, '#07102a')
-      dome.addColorStop(1, '#030612')
-      ctx.fillStyle = dome
-      ctx.fillRect(0, 0, w, h)
+      // galactic plane (Milky Way band)
+      ctx.lineCap = 'round'
+      ctx.lineJoin = 'round'
+      const bands: Array<[number, string]> = [
+        [0.2, 'rgba(160, 190, 255, 0.03)'],
+        [0.1, 'rgba(160, 190, 255, 0.04)'],
+        [0.035, 'rgba(190, 210, 255, 0.055)'],
+      ]
+      for (const [wf, col] of bands) {
+        ctx.lineWidth = R * wf
+        ctx.strokeStyle = col
+        strokeCurves(ctx, [geo.galactic], m, cx, cy, R, true)
+      }
 
-      // Milky Way band
-      ctx.save()
-      ctx.translate(cx, cy)
-      ctx.rotate(-0.42 + ((centerRa - 180) * Math.PI) / 720)
-      const band = ctx.createLinearGradient(0, -ry * 0.34, 0, ry * 0.34)
-      band.addColorStop(0, 'rgba(56, 189, 248, 0)')
-      band.addColorStop(0.5, 'rgba(129, 140, 248, 0.2)')
-      band.addColorStop(1, 'rgba(56, 189, 248, 0)')
-      ctx.fillStyle = band
-      ctx.fillRect(-rx, -ry * 0.34, rx * 2, ry * 0.68)
-      const core = ctx.createLinearGradient(0, -ry * 0.1, 0, ry * 0.1)
-      core.addColorStop(0, 'rgba(226, 232, 240, 0)')
-      core.addColorStop(0.5, 'rgba(226, 232, 240, 0.07)')
-      core.addColorStop(1, 'rgba(226, 232, 240, 0)')
-      ctx.fillStyle = core
-      ctx.fillRect(-rx, -ry * 0.1, rx * 2, ry * 0.2)
-      ctx.restore()
+      // RA/Dec graticule, celestial equator, ecliptic (far side very faint)
+      ctx.lineWidth = 1
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.045)'
+      strokeCurves(ctx, geo.grat, m, cx, cy, R, false)
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.15)'
+      strokeCurves(ctx, geo.grat, m, cx, cy, R, true)
+      ctx.lineWidth = 1.1
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.09)'
+      strokeCurves(ctx, [geo.equator], m, cx, cy, R, false)
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.34)'
+      strokeCurves(ctx, [geo.equator], m, cx, cy, R, true)
+      ctx.setLineDash([4, 5])
+      ctx.lineWidth = 1.1
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.1)'
+      strokeCurves(ctx, [geo.ecliptic], m, cx, cy, R, false)
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.38)'
+      strokeCurves(ctx, [geo.ecliptic], m, cx, cy, R, true)
+      ctx.setLineDash([])
 
-      // stars
-      for (const s of stars) {
-        const p = projectAitoff(s.ra, s.dec, w, h, centerRa, 1)
-        const tw = 0.72 + 0.28 * Math.sin(t * s.speed + s.phase)
-        ctx.globalAlpha = Math.min(1, s.a * tw)
-        ctx.fillStyle = s.tint
-        ctx.beginPath()
-        ctx.arc(p.x, p.y, s.r, 0, Math.PI * 2)
-        ctx.fill()
+      // stars: size and brightness follow magnitude; limb darkening for depth; far side almost invisible
+      const st = geo.stars
+      for (let k = 0; k < TINTS.length; k++) {
+        ctx.fillStyle = TINTS[k]
+        for (let i = st.tintStart[k]; i < st.tintStart[k + 1]; i++) {
+          const x = st.xyz[i * 3]
+          const y = st.xyz[i * 3 + 1]
+          const z = st.xyz[i * 3 + 2]
+          const dz = m[6] * x + m[7] * y + m[8] * z
+          const px = cx + R * (m[0] * x + m[1] * y + m[2] * z)
+          const py = cy - R * (m[3] * x + m[4] * y + m[5] * z)
+          const rad = st.r[i]
+          const alpha = dz >= 0 ? st.a[i] * (0.4 + 0.6 * Math.sqrt(dz)) : st.a[i] * 0.12
+          ctx.globalAlpha = alpha
+          ctx.beginPath()
+          ctx.arc(px, py, dz >= 0 ? rad : rad * 0.8, 0, TAU)
+          ctx.fill()
+          if (rad > 1.3 && dz > 0.1) {
+            ctx.globalAlpha = alpha * 0.12
+            ctx.beginPath()
+            ctx.arc(px, py, rad * 2.6, 0, TAU)
+            ctx.fill()
+          }
+        }
       }
       ctx.globalAlpha = 1
 
-      // grid
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)'
+      // constellations (visible side only)
       ctx.lineWidth = 1
-      for (let ra = 0; ra < 360; ra += 30) {
-        ctx.beginPath()
-        let prevX: number | null = null
-        for (let dec = -85; dec <= 85; dec += 5) {
-          const p = projectAitoff(ra, dec, w, h, centerRa, 1)
-          if (prevX === null || Math.abs(p.x - prevX) > rx * 0.6) ctx.moveTo(p.x, p.y)
-          else ctx.lineTo(p.x, p.y)
-          prevX = p.x
-        }
-        ctx.stroke()
-      }
-      for (const dec of [-60, -30, 0, 30, 60]) {
-        ctx.beginPath()
-        let prevX: number | null = null
-        for (let step = -179; step <= 179; step += 4) {
-          const ra = (centerRa + step + 360) % 360
-          const p = projectAitoff(ra, dec, w, h, centerRa, 1)
-          if (prevX === null || Math.abs(p.x - prevX) > rx * 0.6) ctx.moveTo(p.x, p.y)
-          else ctx.lineTo(p.x, p.y)
-          prevX = p.x
-        }
-        ctx.stroke()
-      }
-
-      // ecliptic
-      ctx.save()
-      ctx.setLineDash([4, 5])
-      ctx.strokeStyle = 'rgba(251, 191, 36, 0.32)'
-      ctx.lineWidth = 1.2
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.24)'
       ctx.beginPath()
-      let prevEcl: number | null = null
-      for (let step = -179; step <= 179; step += 3) {
-        const ra = (centerRa + step + 360) % 360
-        const eclDec = 23.44 * Math.sin((ra * Math.PI) / 180)
-        const p = projectAitoff(ra, eclDec, w, h, centerRa, 1)
-        if (prevEcl === null || Math.abs(p.x - prevEcl) > rx * 0.6) ctx.moveTo(p.x, p.y)
-        else ctx.lineTo(p.x, p.y)
-        prevEcl = p.x
+      for (const con of geo.cons) {
+        let prevOk = false
+        for (let i = 0; i < con.v.length / 3; i++) {
+          const x = con.v[i * 3]
+          const y = con.v[i * 3 + 1]
+          const z = con.v[i * 3 + 2]
+          if (m[6] * x + m[7] * y + m[8] * z > 0.04) {
+            const px = cx + R * (m[0] * x + m[1] * y + m[2] * z)
+            const py = cy - R * (m[3] * x + m[4] * y + m[5] * z)
+            if (prevOk) ctx.lineTo(px, py)
+            else ctx.moveTo(px, py)
+            prevOk = true
+          } else {
+            prevOk = false
+          }
+        }
       }
       ctx.stroke()
-      ctx.restore()
-
-      // constellations
-      ctx.strokeStyle = 'rgba(125, 211, 252, 0.26)'
-      ctx.fillStyle = 'rgba(125, 211, 252, 0.5)'
-      ctx.font = '10px ui-sans-serif, system-ui, sans-serif'
-      ctx.lineWidth = 1
-      for (const con of CONSTELLATIONS) {
-        ctx.beginPath()
-        let prevCon: number | null = null
-        con.stars.forEach(([ra, dec], idx) => {
-          const p = projectAitoff(ra, dec, w, h, centerRa, 1)
-          if (idx === 0 || (prevCon !== null && Math.abs(p.x - prevCon) > rx * 0.5)) ctx.moveTo(p.x, p.y)
-          else ctx.lineTo(p.x, p.y)
-          prevCon = p.x
-        })
-        ctx.stroke()
-        if (wide) {
-          const first = projectAitoff(con.stars[0][0], con.stars[0][1], w, h, centerRa, 1)
-          ctx.fillText(con.name, first.x + 5, first.y - 4)
+      ctx.fillStyle = 'rgb(226, 240, 255)'
+      for (const con of geo.cons) {
+        for (let i = 0; i < con.v.length / 3; i++) {
+          const x = con.v[i * 3]
+          const y = con.v[i * 3 + 1]
+          const z = con.v[i * 3 + 2]
+          const dz = m[6] * x + m[7] * y + m[8] * z
+          if (dz > 0.15) {
+            ctx.globalAlpha = 0.85 * Math.min(1, dz * 1.3)
+            ctx.beginPath()
+            ctx.arc(cx + R * (m[0] * x + m[1] * y + m[2] * z), cy - R * (m[3] * x + m[4] * y + m[5] * z), 1.5, 0, TAU)
+            ctx.fill()
+          }
         }
       }
-
-      // sweep meridian with a fading trail
-      const sweepRa = (t * 22) % 360
-      for (let i = 14; i >= 0; i--) {
-        const ra = (sweepRa - i * 1.7 + 360) % 360
-        ctx.strokeStyle = `rgba(56, 189, 248, ${(i === 0 ? 0.55 : 0.3 * (1 - i / 15)).toFixed(3)})`
-        ctx.lineWidth = i === 0 ? 1.6 : 1.2
-        ctx.beginPath()
-        let prevX: number | null = null
-        for (let dec = -85; dec <= 85; dec += 5) {
-          const p = projectAitoff(ra, dec, w, h, centerRa, 1)
-          if (prevX === null || Math.abs(p.x - prevX) > rx * 0.6) ctx.moveTo(p.x, p.y)
-          else ctx.lineTo(p.x, p.y)
-          prevX = p.x
+      ctx.globalAlpha = 1
+      if (wide) {
+        ctx.font = '10px ui-sans-serif, system-ui, sans-serif'
+        ctx.fillStyle = 'rgb(125, 211, 252)'
+        ctx.textAlign = 'left'
+        for (const con of geo.cons) {
+          const x = con.v[0]
+          const y = con.v[1]
+          const z = con.v[2]
+          const dz = m[6] * x + m[7] * y + m[8] * z
+          if (dz > 0.3) {
+            ctx.globalAlpha = 0.55 * Math.min(1, (dz - 0.3) / 0.4) * fade
+            ctx.fillText(con.name, cx + R * (m[0] * x + m[1] * y + m[2] * z) + 5, cy - R * (m[3] * x + m[4] * y + m[5] * z) - 4)
+          }
         }
-        ctx.stroke()
+        ctx.globalAlpha = 1
       }
 
-      // illustrative sources: ping when the sweep passes
-      const pulse = (Math.sin(t * 3.4) + 1) / 2
-      for (const s of sources) {
-        const p = projectAitoff(s.ra, s.dec, w, h, centerRa, 1)
-        const color = s.kind === 'high' ? '#fbbf24' : s.kind === 'scout' ? '#34d399' : '#38bdf8'
-        const rgb = s.kind === 'high' ? '251, 191, 36' : s.kind === 'scout' ? '52, 211, 153' : '56, 189, 248'
-        if (s.kind === 'high') {
-          const gr = 16 + pulse * 9
-          const glow = ctx.createRadialGradient(p.x, p.y, 1, p.x, p.y, gr)
-          glow.addColorStop(0, 'rgba(251, 191, 36, 0.55)')
-          glow.addColorStop(0.5, 'rgba(245, 158, 11, 0.18)')
-          glow.addColorStop(1, 'rgba(251, 191, 36, 0)')
-          ctx.fillStyle = glow
+      // one slow scan meridian
+      const sweepRa = (time * SWEEP_DEG_PER_S) % 360
+      const sc = Math.cos(sweepRa * D2R)
+      const ss = Math.sin(sweepRa * D2R)
+      const sb = sweepBuf.current
+      const base = geo.meridian0
+      for (let i = 0; i < MERIDIAN_PTS; i++) {
+        const x0 = base[i * 3]
+        const y0 = base[i * 3 + 1]
+        sb[i * 3] = x0 * sc - y0 * ss
+        sb[i * 3 + 1] = x0 * ss + y0 * sc
+        sb[i * 3 + 2] = base[i * 3 + 2]
+      }
+      ctx.lineWidth = 1.1
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.36)'
+      strokeCurves(ctx, [sb], m, cx, cy, R, true)
+
+      // illustrative candidate markers: thin rings, a little brighter right after the scan passes
+      for (let i = 0; i < HERO_SOURCES.length; i++) {
+        const x = geo.sources[i * 3]
+        const y = geo.sources[i * 3 + 1]
+        const z = geo.sources[i * 3 + 2]
+        const dz = m[6] * x + m[7] * y + m[8] * z
+        if (dz <= 0.02) continue
+        const src = HERO_SOURCES[i]
+        const px = cx + R * (m[0] * x + m[1] * y + m[2] * z)
+        const py = cy - R * (m[3] * x + m[4] * y + m[5] * z)
+        const rgb = src.kind === 'high' ? '251, 191, 36' : src.kind === 'scout' ? '52, 211, 153' : '56, 189, 248'
+        const delta = (((sweepRa - src.ra) % 360) + 360) % 360
+        const boost = delta < 24 ? 1 - delta / 24 : 0
+        ctx.globalAlpha = Math.min(1, dz * 2.2)
+        ctx.lineWidth = 1
+        ctx.strokeStyle = `rgba(${rgb}, ${(0.5 + 0.4 * boost).toFixed(3)})`
+        ctx.beginPath()
+        ctx.arc(px, py, 5.2, 0, TAU)
+        ctx.stroke()
+        ctx.fillStyle = `rgb(${rgb})`
+        ctx.beginPath()
+        ctx.arc(px, py, 2.1, 0, TAU)
+        ctx.fill()
+        if (src.kind === 'high') {
+          ctx.strokeStyle = 'rgba(251, 191, 36, 0.65)'
           ctx.beginPath()
-          ctx.arc(p.x, p.y, gr, 0, Math.PI * 2)
-          ctx.fill()
-        }
-        const delta = (((sweepRa - s.ra) % 360) + 360) % 360
-        if (delta < 32) {
-          const k = delta / 32
-          ctx.strokeStyle = `rgba(${rgb}, ${(0.85 * (1 - k)).toFixed(3)})`
-          ctx.lineWidth = 1.4
-          ctx.beginPath()
-          ctx.arc(p.x, p.y, 5 + k * 30, 0, Math.PI * 2)
+          ctx.moveTo(px - 12, py)
+          ctx.lineTo(px - 8, py)
+          ctx.moveTo(px + 8, py)
+          ctx.lineTo(px + 12, py)
+          ctx.moveTo(px, py - 12)
+          ctx.lineTo(px, py - 8)
+          ctx.moveTo(px, py + 8)
+          ctx.lineTo(px, py + 12)
           ctx.stroke()
         }
-        ctx.beginPath()
-        ctx.arc(p.x, p.y, s.kind === 'high' ? 4.2 : 3.2, 0, Math.PI * 2)
-        ctx.fillStyle = color
-        ctx.fill()
       }
+      ctx.globalAlpha = 1
 
       ctx.restore()
 
+      // limb
       ctx.beginPath()
-      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2)
+      ctx.arc(cx, cy, R, 0, TAU)
       ctx.strokeStyle = 'rgba(125, 211, 252, 0.4)'
       ctx.lineWidth = 1.2
       ctx.stroke()
+
+      // reference marks: RA hours on the equator, north celestial pole
+      if (fade > 0.02) {
+        ctx.font = `9px ${MONO}`
+        ctx.textAlign = 'left'
+        ctx.fillStyle = 'rgb(148, 163, 184)'
+        for (let k = 0; k < 6; k++) {
+          const x = geo.hourMarks[k * 3]
+          const y = geo.hourMarks[k * 3 + 1]
+          const dz = m[6] * x + m[7] * y
+          if (dz > 0.3) {
+            const px = cx + R * (m[0] * x + m[1] * y)
+            const py = cy - R * (m[3] * x + m[4] * y)
+            ctx.globalAlpha = 0.65 * Math.min(1, (dz - 0.3) * 2) * fade
+            ctx.beginPath()
+            ctx.arc(px, py, 1.4, 0, TAU)
+            ctx.fill()
+            ctx.fillText(`${k * 4}h`, px + 4, py + 11)
+          }
+        }
+        const npx = cx + R * m[2]
+        const npy = cy - R * m[5]
+        ctx.globalAlpha = 0.75 * fade
+        ctx.strokeStyle = 'rgb(148, 163, 184)'
+        ctx.lineWidth = 1
+        ctx.beginPath()
+        ctx.arc(npx, npy, 2.4, 0, TAU)
+        ctx.stroke()
+        ctx.fillText('NCP', npx + 6, npy - 5)
+        ctx.globalAlpha = 1
+      }
+
+      // side annotations (wide frames only)
+      if (showNotes && fade > 0.02) {
+        const padPx = 14
+        ctx.font = `10px ${MONO}`
+        ctx.textAlign = 'left'
+        ctx.fillStyle = 'rgb(148, 163, 184)'
+        ctx.globalAlpha = 0.85 * fade
+        ctx.fillText('ICRS · J2000.0', padPx, padPx + 8)
+        const raC = (((-90 - spinDeg) % 360) + 360) % 360
+        const hh = Math.floor(raC / 15)
+        const mm = Math.floor((raC / 15 - hh) * 60)
+        ctx.fillText(`CENTER  RA ${pad2(hh)}h ${pad2(mm)}m · Dec +${(TILT / D2R).toFixed(1)}°`, padPx, h - padPx)
+
+        const lx = w - padPx - 132
+        let ly = padPx + 8
+        ctx.lineWidth = 1.2
+        ctx.strokeStyle = 'rgba(125, 211, 252, 0.75)'
+        ctx.beginPath()
+        ctx.moveTo(lx, ly - 3)
+        ctx.lineTo(lx + 18, ly - 3)
+        ctx.stroke()
+        ctx.fillText(legend.eq, lx + 26, ly)
+        ly += 16
+        ctx.setLineDash([3, 3])
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.8)'
+        ctx.beginPath()
+        ctx.moveTo(lx, ly - 3)
+        ctx.lineTo(lx + 18, ly - 3)
+        ctx.stroke()
+        ctx.setLineDash([])
+        ctx.fillText(legend.ecl, lx + 26, ly)
+        ly += 16
+        ctx.lineWidth = 6
+        ctx.lineCap = 'round'
+        ctx.strokeStyle = 'rgba(160, 190, 255, 0.28)'
+        ctx.beginPath()
+        ctx.moveTo(lx + 3, ly - 3)
+        ctx.lineTo(lx + 15, ly - 3)
+        ctx.stroke()
+        ctx.fillText(legend.gal, lx + 26, ly)
+        ctx.globalAlpha = 1
+      }
     },
     reduced,
-    3,
+    4,
   )
 
   return (
     <canvas
       ref={canvasRef}
       role="img"
-      aria-label={t('Animated all-sky map in Aitoff projection with an illustrative sweep line')}
+      aria-label={t('Slowly rotating celestial sphere with an illustrative scan line')}
       style={{ width: '100%', height: '100%', display: 'block' }}
     />
   )
@@ -726,6 +1042,10 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
   const reduced = usePrefersReducedMotion()
   const { t } = useI18n()
   const [showFloating, setShowFloating] = useState(false)
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  const headerRef = useRef<HTMLElement | null>(null)
+  const recedeRef = useRef<HTMLDivElement | null>(null)
+  const recedeProgress = useRef(0)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -744,6 +1064,65 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
     }
   }, [onEnter])
 
+  // The camera "pulls back" from the sphere as the visitor scrolls toward the second section.
+  // One passive listener, throttled with rAF; only transform/opacity are written, and no React re-render happens.
+  useEffect(() => {
+    if (reduced) {
+      recedeProgress.current = 0
+      return
+    }
+    let raf = 0
+    const apply = () => {
+      raf = 0
+      const vh = window.innerHeight || 800
+      const range = vh * 0.95
+      const y = Math.min(window.scrollY, range)
+      const p = y / range
+      const e = p * p * (3 - 2 * p)
+      recedeProgress.current = e
+      const g = recedeRef.current
+      if (g) {
+        g.style.transform = `translate3d(0, ${(y * 0.2).toFixed(1)}px, 0) scale(${(1 - 0.34 * e).toFixed(4)})`
+        g.style.opacity = (1 - 0.82 * e).toFixed(3)
+      }
+      const hd = headerRef.current
+      if (hd) hd.style.opacity = Math.max(0, 1 - p * 1.4).toFixed(3)
+    }
+    const onScroll = () => {
+      if (!raf) raf = requestAnimationFrame(apply)
+    }
+    window.addEventListener('scroll', onScroll, { passive: true })
+    window.addEventListener('resize', onScroll)
+    apply()
+    return () => {
+      window.removeEventListener('scroll', onScroll)
+      window.removeEventListener('resize', onScroll)
+      if (raf) cancelAnimationFrame(raf)
+    }
+  }, [reduced])
+
+  // Second section arrives with a soft fade-up instead of appearing abruptly.
+  useEffect(() => {
+    const els = Array.from(rootRef.current?.querySelectorAll<HTMLElement>('.ss-reveal') ?? [])
+    if (reduced || typeof IntersectionObserver === 'undefined') {
+      els.forEach((el) => el.classList.add('is-in'))
+      return
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const en of entries) {
+          if (en.isIntersecting) {
+            en.target.classList.add('is-in')
+            io.unobserve(en.target)
+          }
+        }
+      },
+      { threshold: 0.12, rootMargin: '0px 0px -8% 0px' },
+    )
+    els.forEach((el) => io.observe(el))
+    return () => io.disconnect()
+  }, [reduced])
+
   const goTo = (id: string) => {
     document.getElementById(id)?.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' })
   }
@@ -752,6 +1131,7 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
 
   return (
     <div
+      ref={rootRef}
       style={{
         position: 'relative',
         overflow: 'hidden',
@@ -796,7 +1176,7 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
       </div>
 
       {/* hero */}
-      <header style={{ ...wrap, textAlign: 'center', paddingTop: 'clamp(22px, 4vw, 48px)', position: 'relative', zIndex: 2 }}>
+      <header ref={headerRef} style={{ ...wrap, textAlign: 'center', paddingTop: 'clamp(22px, 4vw, 48px)', position: 'relative', zIndex: 2 }}>
         <div
           className="ss-fade-up"
           style={{
@@ -870,20 +1250,22 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
       </header>
 
       <section style={{ ...wrap, marginTop: 'clamp(18px, 3vw, 30px)', position: 'relative', zIndex: 1 }}>
-        <div className="ss-fade-in" style={{ ...delay(0.35), width: '100%', aspectRatio: '1.9 / 1', maxHeight: 640 }}>
-          <HeroSky reduced={reduced} />
-        </div>
-        <div style={{ marginTop: 10, textAlign: 'center', fontSize: 12, color: '#64748b' }}>
-          {t('Illustrative all-sky preview in Aitoff projection · the live view in the observatory uses real alerts')}
-        </div>
-        <div className="ss-bob" style={{ display: 'flex', justifyContent: 'center', marginTop: 14, color: '#475569' }}>
-          <ChevronDown size={22} />
+        <div ref={recedeRef} style={{ transformOrigin: '50% 40%', willChange: reduced ? undefined : 'transform, opacity' }}>
+          <div className="ss-fade-in ss-hero-globe" style={delay(0.35)}>
+            <HeroSky reduced={reduced} recede={recedeProgress} />
+          </div>
+          <div style={{ marginTop: 10, textAlign: 'center', fontSize: 12, color: '#64748b' }}>
+            {t('Illustrative celestial sphere · the live all-sky view in the observatory uses real alerts')}
+          </div>
+          <div className="ss-bob" style={{ display: 'flex', justifyContent: 'center', marginTop: 14, color: '#475569' }}>
+            <ChevronDown size={22} />
+          </div>
         </div>
       </section>
 
       {/* the sieve */}
       <section id="how" style={{ ...wrap, paddingTop: 'clamp(56px, 9vw, 110px)' }}>
-        <div style={{ textAlign: 'center', maxWidth: 760, margin: '0 auto' }}>
+        <div className="ss-reveal" style={{ textAlign: 'center', maxWidth: 760, margin: '0 auto' }}>
           <div style={{ fontSize: 12, fontWeight: 800, letterSpacing: '0.14em', color: '#fbbf24' }}>{t('HOW IT WORKS')}</div>
           <h2 className="ss-serif" style={{ margin: '10px 0 0', fontSize: 'clamp(32px, 5vw, 52px)', lineHeight: 1.08, letterSpacing: '-0.02em' }}>
             {t('A sieve with five meshes')}
@@ -893,6 +1275,7 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
           </p>
         </div>
         <div
+          className="ss-reveal"
           style={{
             marginTop: 34,
             height: 'clamp(380px, 50vw, 470px)',
@@ -900,6 +1283,7 @@ export function Landing({ onEnter }: { onEnter: () => void }) {
             border: '1px solid rgba(56, 189, 248, 0.2)',
             background: 'linear-gradient(180deg, rgba(8, 14, 32, 0.9), rgba(3, 6, 15, 0.95))',
             overflow: 'hidden',
+            transitionDelay: '.12s',
           }}
         >
           <SieveCanvas reduced={reduced} />
