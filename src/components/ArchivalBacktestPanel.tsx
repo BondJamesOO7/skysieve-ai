@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronUp, Download, Eye, ExternalLink, FlaskConical, Loader2, Play, RefreshCw, Square } from 'lucide-react'
 import { evaluateSkepticRules } from '../../api/_lib/skeptic'
 import type { BacktestClass, BacktestEvaluatedObject, BacktestVariantEval, BenchmarkSeedItem, CatalogQueryResult, ExplainResponse, GaiaMatch, SimbadMatch, SkybotMatch, VisionTriageResponse } from '../../api/_lib/types'
 import type { ObserverLocation } from '../lib/astronomy'
+import { useI18n } from './i18n'
 
 interface StaticSnapshotJson { version: string; rulesVersion: string; generatedAtUtc: string | null; seedList: BenchmarkSeedItem[]; evaluatedObjects: BacktestEvaluatedObject[]; visionResults: Record<string, VisionTriageResponse> }
 interface BtsLog { url: string; httpStatus: number | null; bytesRead: number; linesRead: number; snPicked: number; samplePreview?: string; error: string | null }
@@ -114,13 +115,16 @@ const TITLES: Record<Exclude<BacktestClass, 'BOGUS_ARTIFACT'>, string> = { SN: '
 const btn = (bg: string, color: string, border = '1px solid #334155') => ({ display: 'inline-flex', alignItems: 'center', gap: 5, padding: '7px 11px', borderRadius: 9, fontSize: 11, fontWeight: 700, background: bg, color, border })
 
 export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { observer: ObserverLocation; onUsageLogged: (r: ExplainResponse) => void }) {
+  const { t: tr } = useI18n()
   const [cohortMode, setCohortMode] = useState<'dev' | 'holdout'>('dev')
   const [seedList, setSeedList] = useState<BenchmarkSeedItem[]>([])
   const [datasetVersion, setDatasetVersion] = useState('dev-v1.2.0-25')
   const [rulesVersion, setRulesVersion] = useState('rules-v2.0.0-frozen')
   const [snapshotStatus, setSnapshotStatus] = useState('Loading...')
   const [btsLog, setBtsLog] = useState<BtsLog | null>(null)
-  const [seeding, setSeeding] = useState(false); const [running, setRunning] = useState(false); const [abortFlag, setAbortFlag] = useState(false)
+  const [seeding, setSeeding] = useState(false); const [running, setRunning] = useState(false)
+  // A ref (not state): the async loop in runLiveBacktest must see the Stop click immediately.
+  const abortRef = useRef(false)
   const [progress, setProgress] = useState({ done: 0, total: 0, failed: 0, stage: '' })
   const [skippedLog, setSkippedLog] = useState<Array<{ oid: string; reason: string }>>([])
   const [evaluated, setEvaluated] = useState<BacktestEvaluatedObject[]>([])
@@ -137,13 +141,13 @@ export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { obs
       const j = (await res.json()) as { ok: boolean; rulesVersion?: string; counts?: Record<string, number>; missingClasses?: string[]; btsLog?: BtsLog; items?: BenchmarkSeedItem[] }
       if (j.btsLog) setBtsLog(j.btsLog)
       if (!j.ok || (j.missingClasses && j.missingClasses.length > 0)) {
-        setError(`Class missing (${(j.missingClasses ?? ['SN']).join(', ')}) — metrics not computable. BTS log: HTTP ${j.btsLog?.httpStatus ?? 'err'}, ${j.btsLog?.bytesRead ?? 0} bytes, ${j.btsLog?.error ?? '0 SN rows'}.`)
+        setError(tr('Class missing ({classes}) — metrics not computable. BTS log: HTTP {status}, {bytes} bytes, {err}.', { classes: (j.missingClasses ?? ['SN']).join(', '), status: j.btsLog?.httpStatus ?? 'err', bytes: j.btsLog?.bytesRead ?? 0, err: j.btsLog?.error ?? '0 SN rows' }))
       }
       if (j.items && j.items.length > 0) {
         setCohortMode('holdout'); setSeedList(j.items); setDatasetVersion(`holdout-v2.0.0-${j.items.length}`); setRulesVersion(j.rulesVersion || 'rules-v2.0.0-frozen')
         setEvaluated([]); setSkippedLog([]); setVisionResults({}); setSnapshotStatus(`Holdout built (${j.items.length} objects, 0 dev overlap)`)
       }
-    } catch (e) { setError(e instanceof Error ? e.message : 'Seed failed') } finally { setSeeding(false) }
+    } catch (e) { setError(e instanceof Error ? e.message : tr('Seed failed')) } finally { setSeeding(false) }
   }
 
   const loadStaticCohort = async (mode: 'dev' | 'holdout') => {
@@ -156,19 +160,19 @@ export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { obs
       setSeedList(j.seedList ?? []); setDatasetVersion(j.version); setRulesVersion(j.rulesVersion || 'rules-v2.0.0-frozen')
       setEvaluated(j.evaluatedObjects ?? []); setVisionResults(j.visionResults ?? {})
       setSnapshotStatus(j.evaluatedObjects?.length > 0 ? `Static JSON loaded (${j.evaluatedObjects.length} objects)` : `Manifest loaded (${j.seedList?.length ?? 0} IDs ready)`)
-    } catch (e) { setError(e instanceof Error ? e.message : 'Load failed') }
+    } catch (e) { setError(e instanceof Error ? e.message : tr('Load failed')) }
   }
 
   useEffect(() => { void loadStaticCohort('dev') }, [])
 
   const runLiveBacktest = async () => {
-    if (seedList.length === 0) { setError('Seed list empty.'); return }
-    setRunning(true); setAbortFlag(false); setError(null); setEvaluated([]); setSkippedLog([]); setVisionResults({}); setVisionStats(null)
+    if (seedList.length === 0) { setError(tr('Seed list empty.')); return }
+    setRunning(true); abortRef.current = false; setError(null); setEvaluated([]); setSkippedLog([]); setVisionResults({}); setVisionStats(null)
     let done = 0; let failed = 0; const collected: BacktestEvaluatedObject[] = []
     setProgress({ done: 0, total: seedList.length, failed: 0, stage: 'Starting...' })
 
     for (const item of seedList) {
-      if (abortFlag) break
+      if (abortRef.current) break
       let evalObj: BacktestEvaluatedObject | null = null; let reason = 'Timeout / HTTP 504'
       setProgress({ done, total: seedList.length, failed, stage: `${item.oid}: ALeRCE+SIMBAD+SkyBoT` })
       for (let a = 0; a < 2 && !evalObj; a++) {
@@ -204,9 +208,9 @@ export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { obs
 
   const runVisionExperiment = async () => {
     if (evaluated.length === 0) return
-    setVisionRunning(true); setVisionNotice('Checking cutout availability on avro.alerce.online...')
+    setVisionRunning(true); setVisionNotice(tr('Checking cutout availability on avro.alerce.online...'))
     const withCandid = evaluated.filter((e) => Boolean(e.firstAlertCandid))
-    const avail: BacktestEvaluatedObject[] = []; let unavail = 0; const nextVis: Record<string, VisionTriageResponse> = {}
+    const avail: BacktestEvaluatedObject[] = []; let unavail = 0; let netErrors = 0; const nextVis: Record<string, VisionTriageResponse> = {}
 
     for (const item of withCandid) {
       try {
@@ -214,21 +218,23 @@ export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { obs
         const j = (await res.json()) as VisionTriageResponse
         if (j.status === 'stamp_available') avail.push(item)
         else { unavail += 1; nextVis[item.seed.oid] = j }
-      } catch { unavail += 1 }
+      } catch { unavail += 1; netErrors += 1 }
     }
     setVisionStats({ available: avail.length, unavailable: unavail }); setVisionResults({ ...nextVis })
-    if (avail.length === 0) { setVisionNotice(`0/${withCandid.length} had PNG cutouts.`); setVisionRunning(false); return }
+    if (avail.length === 0) { setVisionNotice(`0/${withCandid.length} had PNG cutouts.${netErrors > 0 ? ` (${netErrors} request(s) failed)` : ''}`); setVisionRunning(false); return }
     setVisionNotice(`Running pinned Vision model on ${avail.length} available cutouts (${unavail} unavailable)...`)
 
+    let rateLimited = false
     for (const item of avail) {
       try {
         const res = await fetch('/api/vision-triage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ oid: item.seed.oid, candid: item.firstAlertCandid }) })
         const j = (await res.json()) as VisionTriageResponse
         nextVis[item.seed.oid] = j; setVisionResults({ ...nextVis })
-        if (res.status === 429 || j.status === 'rate_limited') { setVisionNotice(`Stopped at rate limit: ${j.reason}`); break }
-      } catch { /* next */ }
+        if (res.status === 429 || j.status === 'rate_limited') { setVisionNotice(`Stopped at rate limit: ${j.reason}`); rateLimited = true; break }
+      } catch { netErrors += 1 }
       await new Promise((r) => window.setTimeout(r, 2200))
     }
+    if (netErrors > 0) setVisionNotice((prev) => `${rateLimited ? (prev ?? '') : ''}${rateLimited ? ' · ' : ''}${netErrors} request(s) failed (network/JSON)`)
     setVisionRunning(false)
   }
 
@@ -262,26 +268,26 @@ export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { obs
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
         <div>
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 7, fontSize: 12, fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#d8b4fe' }}>
-            <FlaskConical size={15} /><span>Archival Benchmark · Frozen Rules &amp; Holdout Split</span>
+            <FlaskConical size={15} /><span>{tr('Archival Benchmark · Frozen Rules & Holdout Split')}</span>
             <span style={{ fontSize: 10, padding: '2px 7px', borderRadius: 999, background: '#1e293b', color: '#7dd3fc', fontFamily: 'monospace' }}>{datasetVersion} · {rulesVersion}</span>
           </div>
           <p style={{ margin: '4px 0 0', fontSize: 11, color: '#94a3b8', lineHeight: 1.5 }}>
-            <strong>{snapshotStatus}.</strong> Frozen rules (<code style={{ color: '#7dd3fc' }}>{rulesVersion}</code>): Variant A (<code style={{ color: '#7dd3fc' }}>t0</code>) marks detection_count N/A; RB/DRB chosen by availability/epoch (<code style={{ color: '#7dd3fc' }}>MJD &lt; 58610</code> sentinel 0 → RB &ge; 0.30, else DRB &ge; 0.50); SIMBAD rejects persistent types only; <strong>Bogus excluded from Precision/Recall</strong>.
+            <strong>{tr(snapshotStatus)}.</strong> Frozen rules (<code style={{ color: '#7dd3fc' }}>{rulesVersion}</code>): Variant A (<code style={{ color: '#7dd3fc' }}>t0</code>) marks detection_count N/A; RB/DRB chosen by availability/epoch (<code style={{ color: '#7dd3fc' }}>MJD &lt; 58610</code> sentinel 0 → RB &ge; 0.30, else DRB &ge; 0.50); SIMBAD rejects persistent types only; <strong>Bogus excluded from Precision/Recall</strong>.
           </p>
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-          <button type="button" disabled={running || seeding} onClick={() => void loadStaticCohort('dev')} style={btn(cohortMode === 'dev' ? '#38bdf8' : '#1e293b', cohortMode === 'dev' ? '#020617' : '#cbd5e1')}>Development Set (25)</button>
-          <button type="button" disabled={running || seeding} onClick={() => void loadStaticCohort('holdout')} style={btn(cohortMode === 'holdout' ? '#38bdf8' : '#1e293b', cohortMode === 'holdout' ? '#020617' : '#cbd5e1')}>Load Static Holdout (/public)</button>
-          <button type="button" disabled={seeding || running} onClick={() => void buildHoldoutCohort()} style={btn('rgba(251,191,36,0.16)', '#fde68a', '1px solid rgba(251,191,36,0.35)')}>{seeding ? 'Building...' : 'Build NEW Holdout (50/Class, 0 Dev Overlap)'}</button>
+          <button type="button" disabled={running || seeding} onClick={() => void loadStaticCohort('dev')} style={btn(cohortMode === 'dev' ? '#38bdf8' : '#1e293b', cohortMode === 'dev' ? '#020617' : '#cbd5e1')}>{tr('Development Set ({n})', { n: 25 })}</button>
+          <button type="button" disabled={running || seeding} onClick={() => void loadStaticCohort('holdout')} style={btn(cohortMode === 'holdout' ? '#38bdf8' : '#1e293b', cohortMode === 'holdout' ? '#020617' : '#cbd5e1')}>{tr('Load Static Holdout (/public)')}</button>
+          <button type="button" disabled={seeding || running} onClick={() => void buildHoldoutCohort()} style={btn('rgba(251,191,36,0.16)', '#fde68a', '1px solid rgba(251,191,36,0.35)')}>{seeding ? tr('Building...') : tr('Build NEW Holdout (50/Class, 0 Dev Overlap)')}</button>
           {!running ? (
-            <button type="button" onClick={() => void runLiveBacktest()} style={btn('rgba(192,132,252,0.2)', '#e9d5ff', '1px solid rgba(192,132,252,0.45)')}>{evaluated.length > 0 ? <RefreshCw size={13} /> : <Play size={13} />}<span>{evaluated.length > 0 ? `Re-run Live (${seedList.length})` : `Run Live (${seedList.length})`}</span></button>
+            <button type="button" onClick={() => void runLiveBacktest()} style={btn('rgba(192,132,252,0.2)', '#e9d5ff', '1px solid rgba(192,132,252,0.45)')}>{evaluated.length > 0 ? <RefreshCw size={13} /> : <Play size={13} />}<span>{evaluated.length > 0 ? tr('Re-run Live ({n})', { n: seedList.length }) : tr('Run Live ({n})', { n: seedList.length })}</span></button>
           ) : (
-            <button type="button" onClick={() => setAbortFlag(true)} style={btn('rgba(244,63,94,0.2)', '#fecdd3', '1px solid rgba(244,63,94,0.45)')}><Square size={12} /><span>Stop ({progress.done}/{progress.total})</span></button>
+            <button type="button" onClick={() => { abortRef.current = true }} style={btn('rgba(244,63,94,0.2)', '#fecdd3', '1px solid rgba(244,63,94,0.45)')}><Square size={12} /><span>{tr('Stop')} ({progress.done}/{progress.total})</span></button>
           )}
           {evaluated.length > 0 && (
             <>
-              <button type="button" disabled={visionRunning} onClick={() => void runVisionExperiment()} style={btn('rgba(52,211,153,0.18)', '#6ee7b7', '1px solid rgba(52,211,153,0.4)')}>{visionRunning ? <Loader2 size={13} /> : <Eye size={13} />}<span>{visionRunning ? 'Running Vision...' : 'Vision Stamp Experiment'}</span></button>
-              <button type="button" onClick={downloadStaticSnapshotJson} style={btn('#1e293b', '#7dd3fc')}><Download size={13} /><span>Save /public JSON</span></button>
+              <button type="button" disabled={visionRunning} onClick={() => void runVisionExperiment()} style={btn('rgba(52,211,153,0.18)', '#6ee7b7', '1px solid rgba(52,211,153,0.4)')}>{visionRunning ? <Loader2 size={13} className="ss-spin" /> : <Eye size={13} />}<span>{visionRunning ? tr('Running Vision...') : tr('Vision Stamp Experiment')}</span></button>
+              <button type="button" onClick={downloadStaticSnapshotJson} style={btn('#1e293b', '#7dd3fc')}><Download size={13} /><span>{tr('Save /public JSON')}</span></button>
             </>
           )}
         </div>
@@ -296,10 +302,10 @@ export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { obs
       {!running && evaluated.length === 0 && seedList.length > 0 && (
         <div style={{ borderRadius: 12, background: 'rgba(56,189,248,0.08)', border: '1px solid rgba(56,189,248,0.3)', padding: 12, display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 11 }}>
           <div>
-            <div style={{ fontWeight: 800, color: '#7dd3fc' }}>Cohort Ready ({cohortMode.toUpperCase()} · {seedList.length} objects queued)</div>
+            <div style={{ fontWeight: 800, color: '#7dd3fc' }}>{tr('Cohort Ready ({mode} · {n} objects queued)', { mode: cohortMode.toUpperCase(), n: seedList.length })}</div>
             <div style={{ color: '#cbd5e1', marginTop: 2, fontFamily: 'monospace', fontSize: 10 }}>SN: {seedCounts.SN ?? 0} · AGN: {seedCounts.AGN ?? 0} · CV/Nova: {seedCounts.CV_STAR ?? 0} · Bogus: {seedCounts.BOGUS_ARTIFACT ?? 0} · Asteroid: {seedCounts.ASTEROID ?? 0}</div>
           </div>
-          <button type="button" onClick={() => void runLiveBacktest()} style={btn('#38bdf8', '#020617', 'none')}><Play size={13} /><span>Run Live Evaluation Now ({seedList.length})</span></button>
+          <button type="button" onClick={() => void runLiveBacktest()} style={btn('#38bdf8', '#020617', 'none')}><Play size={13} /><span>{tr('Run Live Evaluation Now ({n})', { n: seedList.length })}</span></button>
         </div>
       )}
 
@@ -309,13 +315,13 @@ export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { obs
           {skippedLog.length > 0 && <div style={{ fontSize: 10, color: '#fda4af', marginTop: 3 }}>Skipped: {skippedLog.slice(0, 8).map((s) => `${s.oid} (${s.reason})`).join(' · ')}{skippedLog.length > 8 ? ` (+${skippedLog.length - 8} more)` : ''}</div>}
         </div>
       )}
-      {error && <div style={{ borderRadius: 10, padding: '10px 12px', background: 'rgba(244,63,94,0.14)', border: '1px solid rgba(244,63,94,0.4)', color: '#fecdd3', fontSize: 12 }}><strong>Error:</strong> {error}</div>}
+      {error && <div style={{ borderRadius: 10, padding: '10px 12px', background: 'rgba(244,63,94,0.14)', border: '1px solid rgba(244,63,94,0.4)', color: '#fecdd3', fontSize: 12 }}><strong>{tr('Error:')}</strong> {error}</div>}
 
       {evaluated.length > 0 && (
         <>
           {mT0.snMissing && (
             <div style={{ borderRadius: 10, padding: '10px 12px', background: 'rgba(244,63,94,0.16)', border: '1px solid rgba(244,63,94,0.45)', color: '#fecdd3', fontSize: 12, fontWeight: 700 }}>
-              Class missing (SN n = 0) — Precision / Recall metrics not computable.
+              {tr('Class missing (SN n = 0) — Precision / Recall metrics not computable.')}
             </div>
           )}
 
@@ -324,30 +330,30 @@ export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { obs
               [{cohortMode.toUpperCase()} COHORT · BOGUS EXCLUDED] SN PREVALENCE = {mT0.prevalencePct ?? 'N/A'}% · ACCEPT-ALL BASELINE = {mT0.acceptAllPrecisionPct ?? 'N/A'}%
             </div>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11, fontFamily: 'monospace' }}>
-              <thead><tr style={{ borderBottom: '1px solid #1e293b', color: '#94a3b8', fontSize: 10 }}><th style={{ padding: '4px 8px', textAlign: 'left' }}>Variant / Headline</th><th style={{ padding: '4px 8px', textAlign: 'left' }}>Metric (95% Wilson CI)</th><th style={{ padding: '4px 8px', textAlign: 'left' }}>Recall / Coverage</th><th style={{ padding: '4px 8px', textAlign: 'left' }}>Details / Matrix</th></tr></thead>
+              <thead><tr style={{ borderBottom: '1px solid #1e293b', color: '#94a3b8', fontSize: 10 }}><th style={{ padding: '4px 8px', textAlign: 'left' }}>{tr('Variant / Headline')}</th><th style={{ padding: '4px 8px', textAlign: 'left' }}>{tr('Metric (95% Wilson CI)')}</th><th style={{ padding: '4px 8px', textAlign: 'left' }}>{tr('Recall / Coverage')}</th><th style={{ padding: '4px 8px', textAlign: 'left' }}>{tr('Details / Matrix')}</th></tr></thead>
               <tbody>
                 {[{ name: 'Variant A: First Alert (t0, detection_count N/A)', m: mT0 }, { name: 'Variant B: First 3 Days (t0 + 72h)', m: m72 }].map(({ name, m }) => (
                   <tr key={name} style={{ borderBottom: '1px solid rgba(30,41,59,0.5)', color: '#e2e8f0' }}>
-                    <td style={{ padding: '5px 8px', fontWeight: 700 }}>{name}</td>
-                    <td style={{ padding: '5px 8px', color: '#34d399' }}>Prec: {m.snMissing ? 'N/A (SN missing)' : `${m.precisionPct ?? 'n/a'}%`} {m.precisionCI95 ? `[${m.precisionCI95[0]}%–${m.precisionCI95[1]}%]` : ''}</td>
-                    <td style={{ padding: '5px 8px', color: '#38bdf8' }}>Rec: {m.snMissing ? 'N/A (SN missing)' : `${m.recallPct ?? 'n/a'}%`} {m.recallCI95 ? `[${m.recallCI95[0]}%–${m.recallCI95[1]}%]` : ''}</td>
+                    <td style={{ padding: '5px 8px', fontWeight: 700 }}>{tr(name)}</td>
+                    <td style={{ padding: '5px 8px', color: '#34d399' }}>Prec: {m.snMissing ? tr('N/A (SN missing)') : `${m.precisionPct ?? 'n/a'}%`} {m.precisionCI95 ? `[${m.precisionCI95[0]}%–${m.precisionCI95[1]}%]` : ''}</td>
+                    <td style={{ padding: '5px 8px', color: '#38bdf8' }}>Rec: {m.snMissing ? tr('N/A (SN missing)') : `${m.recallPct ?? 'n/a'}%`} {m.recallCI95 ? `[${m.recallCI95[0]}%–${m.recallCI95[1]}%]` : ''}</td>
                     <td style={{ padding: '5px 8px' }}>TP={m.tp} · FP={m.fp} · FN={m.fn} · TN={m.tn} (n={m.n})</td>
                   </tr>
                 ))}
                 {/* Separate Headline Row: Asteroids */}
                 <tr style={{ background: 'rgba(251,191,36,0.06)', color: '#fde68a' }}>
-                  <td style={{ padding: '5px 8px', fontWeight: 800 }}>Headline Row: Asteroids ({variantTab === 'first_alert' ? 't0' : 't0+72h'})</td>
+                  <td style={{ padding: '5px 8px', fontWeight: 800 }}>{tr('Headline Row: Asteroids ({v})', { v: variantTab === 'first_alert' ? 't0' : 't0+72h' })}</td>
                   <td style={{ padding: '5px 8px' }}>FP Rate: {activeM.byClass.ASTEROID.fpRatePct ?? 'n/a'}% {activeM.byClass.ASTEROID.fpCI95 ? `[${activeM.byClass.ASTEROID.fpCI95[0]}%–${activeM.byClass.ASTEROID.fpCI95[1]}%]` : ''}</td>
-                  <td style={{ padding: '5px 8px' }}>SkyBoT answered: {activeM.byClass.ASTEROID.skybotOk}/{activeM.byClass.ASTEROID.n}</td>
-                  <td style={{ padding: '5px 8px' }}>t0 MPC ssdistnr hits: {activeM.byClass.ASTEROID.mpcSsoHits}/{activeM.byClass.ASTEROID.n} · Rejected: {activeM.byClass.ASTEROID.rejected}/{activeM.byClass.ASTEROID.n}</td>
+                  <td style={{ padding: '5px 8px' }}>{tr('SkyBoT answered')}: {activeM.byClass.ASTEROID.skybotOk}/{activeM.byClass.ASTEROID.n}</td>
+                  <td style={{ padding: '5px 8px' }}>t0 MPC ssdistnr hits: {activeM.byClass.ASTEROID.mpcSsoHits}/{activeM.byClass.ASTEROID.n} · {tr('Rejected')}: {activeM.byClass.ASTEROID.rejected}/{activeM.byClass.ASTEROID.n}</td>
                 </tr>
               </tbody>
             </table>
           </div>
 
           <div style={{ display: 'flex', gap: 6 }}>
-            <button type="button" onClick={() => setVariantTab('first_alert')} style={btn(variantTab === 'first_alert' ? '#38bdf8' : '#1e293b', variantTab === 'first_alert' ? '#020617' : '#cbd5e1', 'none')}>Inspect Variant A (t0)</button>
-            <button type="button" onClick={() => setVariantTab('first_3_days')} style={btn(variantTab === 'first_3_days' ? '#38bdf8' : '#1e293b', variantTab === 'first_3_days' ? '#020617' : '#cbd5e1', 'none')}>Inspect Variant B (t0 + 72h)</button>
+            <button type="button" onClick={() => setVariantTab('first_alert')} style={btn(variantTab === 'first_alert' ? '#38bdf8' : '#1e293b', variantTab === 'first_alert' ? '#020617' : '#cbd5e1', 'none')}>{tr('Inspect Variant A (t0)')}</button>
+            <button type="button" onClick={() => setVariantTab('first_3_days')} style={btn(variantTab === 'first_3_days' ? '#38bdf8' : '#1e293b', variantTab === 'first_3_days' ? '#020617' : '#cbd5e1', 'none')}>{tr('Inspect Variant B (t0 + 72h)')}</button>
           </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 }}>
@@ -356,8 +362,8 @@ export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { obs
               const isSn = cls === 'SN'; const ci = wilsonCI95(isSn ? b.triagedPositive : b.rejected, b.n)
               return (
                 <div key={cls} style={{ borderRadius: 12, background: '#040711', border: '1px solid #1e293b', padding: 10, fontSize: 11 }}>
-                  <div style={{ fontSize: 10, fontWeight: 700, color: '#94a3b8' }}>{TITLES[cls]} (n={b.n})</div>
-                  <div style={{ marginTop: 4, fontSize: 15, fontWeight: 800, color: isSn ? '#34d399' : '#fbbf24' }}>{isSn ? `${b.triagedPositive}/${b.n} Survived` : `${b.rejected}/${b.n} Rejected`}{ci && <span style={{ fontSize: 10, fontWeight: 500, color: '#94a3b8', marginLeft: 5 }}>[{ci[0]}–{ci[1]}%]</span>}</div>
+                  <div style={{ fontSize: 10, fontWeight: 700, color: '#94a3b8' }}>{tr(TITLES[cls])} (n={b.n})</div>
+                  <div style={{ marginTop: 4, fontSize: 15, fontWeight: 800, color: isSn ? '#34d399' : '#fbbf24' }}>{isSn ? tr('{a}/{n} Survived', { a: b.triagedPositive, n: b.n }) : tr('{a}/{n} Rejected', { a: b.rejected, n: b.n })}{ci && <span style={{ fontSize: 10, fontWeight: 500, color: '#94a3b8', marginLeft: 5 }}>[{ci[0]}–{ci[1]}%]</span>}</div>
                   {!isSn && <div style={{ marginTop: 2, fontSize: 10, fontFamily: 'monospace', color: '#fda4af' }}>FP Rate: {b.fpRatePct ?? 'n/a'}% {b.fpCI95 ? `[${b.fpCI95[0]}–${b.fpCI95[1]}%]` : ''}</div>}
                   <div style={{ marginTop: 3, fontSize: 10, fontFamily: 'monospace', color: '#94a3b8' }}>SIMBAD type: {b.simbadTypeMatch} · Gaia: {b.gaiaOk}/{b.n} · SkyBoT: {b.skybotOk}/{b.n}</div>
                 </div>
@@ -367,8 +373,8 @@ export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { obs
 
           {bogusRows.length > 0 && (
             <div style={{ borderRadius: 12, background: 'rgba(245,158,11,0.08)', border: '1px solid rgba(245,158,11,0.35)', padding: 12, fontSize: 11 }}>
-              <div style={{ fontWeight: 800, color: '#fcd34d', marginBottom: 4 }}>Separate: Bogus Cohort Label Disagreement (Excluded from Precision/Recall · n = {bogusRows.length})</div>
-              <div style={{ color: '#cbd5e1', marginBottom: 6 }}>ALeRCE <code style={{ color: '#7dd3fc' }}>stamp_classifier=bogus</code> where DRB/RB passes real threshold: <strong>{bogusDrbHigh}/{bogusRows.length}</strong> · Vision agrees artifact: <strong>{bogusVisArt}/{bogusVisDone.length}</strong></div>
+              <div style={{ fontWeight: 800, color: '#fcd34d', marginBottom: 4 }}>{tr('Separate: Bogus Cohort Label Disagreement (Excluded from Precision/Recall · n = {n})', { n: bogusRows.length })}</div>
+              <div style={{ color: '#cbd5e1', marginBottom: 6 }}>ALeRCE <code style={{ color: '#7dd3fc' }}>stamp_classifier=bogus</code> where DRB/RB passes real threshold: <strong>{bogusDrbHigh}/{bogusRows.length}</strong> · {tr('Vision agrees artifact')}: <strong>{bogusVisDone.length > 0 ? `${bogusVisArt}/${bogusVisDone.length}` : 'n/a'}</strong></div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, fontFamily: 'monospace', fontSize: 10 }}>
                 {bogusRows.map((r) => {
                   const v = r.firstAlert; const s = v.rbFieldUsed === 'DRB' ? `DRB=${v.candidate.ztfMetrics?.medianDrb?.toFixed(3)}` : `RB=${v.candidate.ztfMetrics?.medianRb?.toFixed(3)}`; const vis = visionResults[r.seed.oid]
@@ -380,16 +386,16 @@ export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { obs
 
           {(visEntries.length > 0 || visionNotice) && (
             <div style={{ borderRadius: 12, background: '#040814', border: '1px solid rgba(52,211,153,0.35)', padding: 12, fontSize: 11 }}>
-              <div style={{ fontWeight: 800, color: '#6ee7b7', marginBottom: 4 }}>Multimodal Vision Stamp Experiment · Pinned Model: {vModel}</div>
-              {visionNotice && <div style={{ color: '#fbbf24', marginBottom: 4 }}>{visionNotice}</div>}
-              <div style={{ color: '#cbd5e1' }}>Completed: <strong>{visDone.length}</strong> · Unavailable: <strong>{visUnavail}</strong>{visionStats ? ` (pre-checked ${visionStats.available} avail)` : ''} · Accuracy (Bogus vs Non-Bogus): <strong>{vAcc !== null ? `${vAcc}% (${vTp + vTn}/${visDone.length})` : 'n/a'}</strong> · Matrix (Bogus=Pos): <strong>TP={vTp}, FP={vFp}, FN={vFn}, TN={vTn}</strong></div>
+              <div style={{ fontWeight: 800, color: '#6ee7b7', marginBottom: 4 }}>{tr('Multimodal Vision Stamp Experiment')} · {tr('Pinned Model')}: {vModel}</div>
+              {visionNotice && <div style={{ color: '#fbbf24', marginBottom: 4 }}>{tr(visionNotice)}</div>}
+              <div style={{ color: '#cbd5e1' }}>{tr('Completed')}: <strong>{visDone.length}</strong> · {tr('Unavailable')}: <strong>{visUnavail}</strong>{visionStats ? ` (pre-checked ${visionStats.available} avail)` : ''} · {tr('Accuracy (Bogus vs Non-Bogus)')}: <strong>{vAcc !== null ? `${vAcc}% (${vTp + vTn}/${visDone.length})` : 'n/a'}</strong> · {tr('Matrix (Bogus=Pos)')}: <strong>TP={vTp}, FP={vFp}, FN={vFn}, TN={vTn}</strong></div>
               <div style={{ color: '#94a3b8', marginTop: 2, fontSize: 10, fontFamily: 'monospace' }}>Tokens: {vTot.toLocaleString()} (in={vPrompt}, out={vComp}, thinking={vThink}) · Est. Paid Cost: ${vCost.toFixed(6)} ({visDone.length > 0 ? `$${(vCost / visDone.length).toFixed(6)}/obj` : 'n/a'}; $0.00 actual on free tier)</div>
             </div>
           )}
 
           <div style={{ overflowX: 'auto', maxHeight: 460 }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11, textAlign: 'left' }}>
-              <thead><tr style={{ borderBottom: '1px solid #1e293b', color: '#94a3b8', fontFamily: 'monospace', fontSize: 10 }}><th style={{ padding: '6px 8px' }}>Object</th><th style={{ padding: '6px 8px' }}>Label &amp; Source</th><th style={{ padding: '6px 8px' }}>Dets / Field</th><th style={{ padding: '6px 8px' }}>SIMBAD (3″)</th><th style={{ padding: '6px 8px' }}>Gaia DR3 (3″)</th><th style={{ padding: '6px 8px' }}>SkyBoT / MPC</th><th style={{ padding: '6px 8px' }}>Decision</th><th style={{ padding: '6px 8px' }}>Vision</th><th style={{ padding: '6px 8px' }}>Details</th></tr></thead>
+              <thead><tr style={{ borderBottom: '1px solid #1e293b', color: '#94a3b8', fontFamily: 'monospace', fontSize: 10 }}><th style={{ padding: '6px 8px' }}>{tr('Object')}</th><th style={{ padding: '6px 8px' }}>{tr('Label & Source')}</th><th style={{ padding: '6px 8px' }}>{tr('Dets / Field')}</th><th style={{ padding: '6px 8px' }}>SIMBAD (3″)</th><th style={{ padding: '6px 8px' }}>Gaia DR3 (3″)</th><th style={{ padding: '6px 8px' }}>SkyBoT / MPC</th><th style={{ padding: '6px 8px' }}>{tr('Decision')}</th><th style={{ padding: '6px 8px' }}>Vision</th><th style={{ padding: '6px 8px' }}>{tr('Details')}</th></tr></thead>
               <tbody>
                 {evaluated.map((row) => {
                   const v = variantTab === 'first_alert' ? row.firstAlert : row.first3Days
@@ -397,20 +403,20 @@ export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { obs
                   const ssDist = v.candidate.ztfMetrics?.ssDistArcsec; const vis = visionResults[row.seed.oid]; const exp = Boolean(expandedRows[row.seed.oid])
                   const valShown = v.rbFieldUsed === 'DRB' ? `DRB ${v.candidate.ztfMetrics?.medianDrb?.toFixed(3)}` : v.rbFieldUsed === 'RB' ? `RB ${v.candidate.ztfMetrics?.medianRb?.toFixed(3)}` : 'n/a'
                   return (
-                    <>
-                      <tr key={row.seed.oid} style={{ borderBottom: '1px solid rgba(30,41,59,0.65)', color: '#e2e8f0' }}>
+                    <Fragment key={row.seed.oid}>
+                      <tr style={{ borderBottom: '1px solid rgba(30,41,59,0.65)', color: '#e2e8f0' }}>
                         <td style={{ padding: '6px 8px', fontFamily: 'monospace', fontWeight: 700 }}><a href={v.candidate.evidence.explorerUrl} target="_blank" rel="noopener noreferrer" style={{ color: '#38bdf8', display: 'inline-flex', alignItems: 'center', gap: 3, textDecoration: 'none' }}>{row.seed.oid} <ExternalLink size={10} /></a></td>
                         <td style={{ padding: '6px 8px' }}><div style={{ fontWeight: 700 }}>{row.seed.labelText}{row.seed.iauId ? ` (${row.seed.iauId})` : ''}</div><div style={{ fontSize: 9, color: row.seed.labelSource.startsWith('TNS') ? '#34d399' : '#94a3b8' }}>{row.seed.labelSource}</div></td>
                         <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>{v.truncatedDetections}/{v.totalDetectionsAvailable} · {valShown}</td>
                         <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}><span style={{ color: v.simbadTypeMatch === 'type_match' ? '#34d399' : v.simbadTypeMatch === 'other_match' ? '#38bdf8' : sim.status === 'not_run' ? '#fbbf24' : '#94a3b8' }}>{sim.status === 'match' ? `${sim.matches[0]?.mainId} [${v.simbadMatchedOtype}]` : sim.status}</span>{sim.status === 'not_run' && <div style={{ fontSize: 9, color: '#fda4af' }}>{sim.rawSummary}</div>}</td>
                         <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}><span style={{ color: gaia.status === 'match' ? '#34d399' : gaia.status === 'not_run' ? '#fbbf24' : '#94a3b8' }}>{gaia.status === 'match' ? `${gaia.matchCount} star` : gaia.status}</span>{gaia.status === 'not_run' && <div style={{ fontSize: 9, color: '#fda4af' }}>{gaia.rawSummary}</div>}</td>
                         <td style={{ padding: '6px 8px', fontFamily: 'monospace' }}>{ssDist != null ? `MPC ${ssDist}"` : 'MPC none'} · {sky.status === 'match' ? sky.matches[0]?.name : sky.status}{sky.status === 'not_run' && <div style={{ fontSize: 9, color: '#fda4af' }}>{sky.rawSummary}</div>}</td>
-                        <td style={{ padding: '6px 8px', fontFamily: 'monospace', color: row.seed.expectedClass === 'BOGUS_ARTIFACT' ? '#94a3b8' : v.triagedAsTransientCandidate ? '#34d399' : '#fbbf24', fontWeight: 700 }}>{row.seed.expectedClass === 'BOGUS_ARTIFACT' ? `DISAGREE_VIEW (${v.candidate.skeptic.heuristicScore})` : `${v.triagedAsTransientCandidate ? 'CANDIDATE' : 'REJECTED'} (${v.candidate.skeptic.heuristicScore})`}</td>
+                        <td style={{ padding: '6px 8px', fontFamily: 'monospace', color: row.seed.expectedClass === 'BOGUS_ARTIFACT' ? '#94a3b8' : v.triagedAsTransientCandidate ? '#34d399' : '#fbbf24', fontWeight: 700 }}>{row.seed.expectedClass === 'BOGUS_ARTIFACT' ? `${tr('DISAGREE_VIEW')} (${v.candidate.skeptic.heuristicScore})` : `${v.triagedAsTransientCandidate ? tr('CANDIDATE') : tr('REJECTED')} (${v.candidate.skeptic.heuristicScore})`}</td>
                         <td style={{ padding: '6px 8px', fontFamily: 'monospace', fontSize: 10 }}>{vis ? (vis.status === 'completed' ? `${vis.prediction} (${vis.usage.totalTokens}t, th=${vis.usage.thinkingTokens})` : vis.status) : '—'}</td>
-                        <td style={{ padding: '6px 8px' }}><button type="button" onClick={() => setExpandedRows((p) => ({ ...p, [row.seed.oid]: !p[row.seed.oid] }))} style={{ display: 'inline-flex', alignItems: 'center', gap: 3, background: '#1e293b', color: '#cbd5e1', padding: '3px 6px', borderRadius: 5, fontSize: 10 }}>{exp ? <ChevronUp size={11} /> : <ChevronDown size={11} />}<span>Details</span></button></td>
+                        <td style={{ padding: '6px 8px' }}><button type="button" onClick={() => setExpandedRows((p) => ({ ...p, [row.seed.oid]: !p[row.seed.oid] }))} style={{ display: 'inline-flex', alignItems: 'center', gap: 3, background: '#1e293b', color: '#cbd5e1', padding: '3px 6px', borderRadius: 5, fontSize: 10 }}>{exp ? <ChevronUp size={11} /> : <ChevronDown size={11} />}<span>{tr('Details')}</span></button></td>
                       </tr>
                       {exp && (
-                        <tr key={`${row.seed.oid}-d`} style={{ background: '#020617', borderBottom: '1px solid #1e293b' }}>
+                        <tr style={{ background: '#020617', borderBottom: '1px solid #1e293b' }}>
                           <td colSpan={9} style={{ padding: '10px 12px', fontSize: 10, fontFamily: 'monospace', color: '#cbd5e1' }}>
                             <div style={{ marginBottom: 4, color: '#7dd3fc' }}>Rules: {v.rulesVersion} · t0 MJD: {v.t0Mjd ?? 'n/a'} · t0 candid: {v.t0Candid ?? 'n/a'} · {v.drbSelectionReason}</div>
                             <div style={{ marginBottom: 4 }}><strong>Score ({v.candidate.skeptic.heuristicScore}/100):</strong> {v.candidate.skeptic.scoreBreakdown.map((s) => `${s.label}: ${s.points >= 0 ? '+' : ''}${s.points}`).join(' · ')}</div>
@@ -418,7 +424,7 @@ export function ArchivalBacktestPanel({ observer: _o, onUsageLogged: _u }: { obs
                           </td>
                         </tr>
                       )}
-                    </>
+                    </Fragment>
                   )
                 })}
               </tbody>
