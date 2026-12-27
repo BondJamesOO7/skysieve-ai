@@ -1,0 +1,27 @@
+name: Daily sky scan
+
+# Keeps a public, dated log of the ZTF alerts that no catalog recognized that day.
+on:
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Save today's follow-up list
+        run: |
+          mkdir -p observations
+          curl --fail --silent --max-time 90 "https://skysieve-ai-five.vercel.app/api/scan?mode=ztf&format=csv" -o "observations/$(date -u +%F).csv"
+      - name: Commit
+        run: |
+          git config user.name "skysieve-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add observations
+          git diff --cached --quiet || git commit -m "Daily sky scan $(date -u +%F)"
+          git push
