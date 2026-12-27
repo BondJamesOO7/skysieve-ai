@@ -129,3 +129,5 @@ export interface VisionTriageResponse {
   stampUrls: { science: string; template: string; difference: string }
   usage: { promptTokens: number; completionTokens: number; thinkingTokens: number; totalTokens: number; estimatedPaidCostUsd: number; pricingBasis: string }
 }
+
+export type BacktestClass = BenchmarkClass

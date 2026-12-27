@@ -20,3 +20,11 @@
 - **Does not confirm discoveries** and **cannot submit observations to the Minor Planet Center (MPC)**.
 - Does **not** run Pan-STARRS TAP queries, MPC checker, or LEO satellite orbital propagation.
 - Compute & Token Scaling estimates are labeled **Projection (not measured)** unless backed by actual logged LLM calls in the current session.
+
+## Follow-up list and daily log
+
+`/api/scan?mode=ztf&format=csv` lists the ZTF alerts of the current sweep for which SIMBAD, Gaia and SkyBoT were all queried and returned no match. A GitHub Actions job saves it once a day in `observations/`. **No match is not a discovery**: each object still needs independent follow-up.
+
+## License
+
+[MIT](LICENSE)

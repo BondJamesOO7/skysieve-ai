@@ -1,4 +1,17 @@
+import { createHash } from 'node:crypto'
 import type { ExplainResponse, SkyCandidate } from './_lib/types.js'
+
+const MAX_PAYLOAD_CHARS = 60_000
+
+/** The candidate comes from the browser, so its shape and size are checked before anything uses it. */
+function isValidCandidate(c: any): boolean {
+  const okQuery = (q: any) => q && typeof q.status === 'string' && Array.isArray(q.matches)
+  return (
+    typeof c?.id === 'string' && /^[A-Za-z0-9_.\- ]{1,40}$/.test(c.id) &&
+    okQuery(c.crossMatch?.simbad) && okQuery(c.crossMatch?.gaia) && okQuery(c.crossMatch?.skybot) &&
+    Array.isArray(c.skeptic?.rules)
+  )
+}
 
 interface VisibilityContext {
   observerLabel: string
@@ -338,14 +351,15 @@ export default async function handler(req: any, res: any) {
     return res.status(405).json({ ok: false, error: 'Use POST' })
   }
 
-  const candidate = req.body?.candidate as SkyCandidate | undefined
+  const candidate = req.body?.candidate as SkyCandidate
   const visibility = req.body?.visibility as VisibilityContext | undefined
-  if (!candidate || !candidate.id) {
-    return res.status(400).json({ ok: false, error: 'Missing candidate payload' })
+  if (!isValidCandidate(candidate) || JSON.stringify(req.body).length > MAX_PAYLOAD_CHARS) {
+    return res.status(400).json({ ok: false, error: 'Missing or invalid candidate payload' })
   }
 
   // Return cached per-object explanation before counting against rate limit
-  const cacheKey = `${candidate.id}:${candidate.crossMatch.simbad.status}:${candidate.crossMatch.gaia.status}:${candidate.crossMatch.skybot.status}`
+  // Keyed by everything sent to the model: altered data can never be served to someone else.
+  const cacheKey = createHash('sha256').update(JSON.stringify(buildPromptPayload(candidate!, visibility))).digest('hex')
   const cached = explainObjectCache.get(cacheKey)
   if (cached && cached.expiresAt > Date.now()) {
     return res.status(200).json({ ...cached.response, cached: true })

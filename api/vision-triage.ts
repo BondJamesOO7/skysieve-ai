@@ -102,6 +102,7 @@ export default async function handler(req: any, res: any) {
       const s = raw.indexOf('{'); const e = raw.lastIndexOf('}')
       if (s === -1 || e <= s) { lastErr = `${PINNED_VISION_MODEL} non-JSON output`; continue }
       const parsed = JSON.parse(raw.slice(s, e + 1)) as { prediction?: 'real' | 'artifact'; confidence?: 'high' | 'medium' | 'low'; reason?: string }
+      if (parsed.prediction !== 'real' && parsed.prediction !== 'artifact') { lastErr = `${PINNED_VISION_MODEL} gave no valid prediction`; continue }
       const promptTokens = data.usageMetadata?.promptTokenCount ?? 0
       const completionTokens = data.usageMetadata?.candidatesTokenCount ?? 0
       const thinkingTokens = data.usageMetadata?.thoughtsTokenCount ?? 0
@@ -109,8 +110,8 @@ export default async function handler(req: any, res: any) {
       const estimatedPaidCostUsd = Number(((promptTokens * 0.30 + (completionTokens + thinkingTokens) * 2.50) / 1_000_000).toFixed(6))
       const out: VisionTriageResponse = {
         ok: true, oid, candid, status: 'completed',
-        prediction: parsed.prediction === 'artifact' ? 'artifact' : 'real',
-        confidence: parsed.confidence ?? 'medium',
+        prediction: parsed.prediction,
+        confidence: parsed.confidence ?? 'low',
         reason: parsed.reason || 'Classified from cutouts.',
         model: PINNED_VISION_MODEL, retriesUsed, stampUrls,
         usage: { promptTokens, completionTokens, thinkingTokens, totalTokens, estimatedPaidCostUsd, pricingBasis: 'Estimated at paid Flash rates ($0.30/1M in + $2.50/1M out); $0.00 actual on free tier' },

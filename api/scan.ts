@@ -251,7 +251,8 @@ async function fetchNasaNeoScout(limit = 5): Promise<Omit<SkyCandidate, 'crossMa
     }>
   }>(summaryUrl, 3000)
 
-  const rows = Array.isArray(json?.data) ? json.data.slice(0, limit) : []
+  if (!Array.isArray(json?.data)) throw new Error('NASA JPL Scout did not answer')
+  const rows = json.data.slice(0, limit)
   if (rows.length === 0) return []
 
   return mapWithConcurrency(rows, 3, async (row, idx) => {
@@ -364,13 +365,15 @@ async function fetchZtfMultiRegionAlerts(): Promise<{
   const responses = await Promise.all(
     regionQueries.map(async (url) => {
       const json = await fetchJsonTimeout<{ items?: ALeRCEObjectRow[] }>(url, 2600)
+      const answered = Array.isArray(json?.items)
       const items = Array.isArray(json?.items)
         ? json.items.filter((i) => i?.oid && typeof i.meanra === 'number' && typeof i.meandec === 'number')
         : []
-      return { url, items }
+      return { url, items, answered }
     }),
   )
 
+  if (!responses.some((r) => r.answered)) throw new Error('ZTF / ALeRCE did not answer')
   const regionsActive = responses.filter((r) => r.items.length > 0).length
   const seenOids = new Set<string>()
   const picked: Array<{ item: ALeRCEObjectRow; sourceUrl: string }> = []
@@ -494,14 +497,36 @@ function computeSkySpread(candidates: SkyCandidate[], regionsQueried: number) {
   return { regionsQueried, raSpanDeg, decSpanDeg }
 }
 
+/**
+ * ZTF alerts for which SIMBAD, Gaia and SkyBoT were all asked and none returned a match.
+ * A list for follow-up, not a list of discoveries.
+ */
+function toFollowUpCsv(scan: ScanResponse): string {
+  const rows = scan.candidates
+    .filter((c) => c.archive === 'ZTF / ALeRCE' && [c.crossMatch.simbad, c.crossMatch.gaia, c.crossMatch.skybot].every((q) => q.status === 'no_match'))
+    .map((c) => [scan.scannedAt, c.id, c.ra, c.dec, c.apparentMagnitude ?? '', c.detections, c.skeptic.heuristicScore, c.evidence.explorerUrl].join(','))
+  return ['scanned_at,object,ra_deg,dec_deg,magnitude,detections,score,url', ...rows].join('\n') + '\n'
+}
+
 export default async function handler(req: any, res: any) {
   try {
     const sweepStartedAt = Date.now()
     const mode = String(req?.query?.mode || 'all')
+    // A source that fails is reported, never shown as "nothing found".
+    const sourceWarnings: string[] = []
+    const orWarn = <T,>(source: Promise<T>, empty: T): Promise<T> =>
+      source.catch((err: unknown) => {
+        sourceWarnings.push(err instanceof Error ? err.message : 'A source did not answer')
+        return empty
+      })
+    const noZtf = { candidates: [], regionsActive: 0 }
     const [nasaRaw, ztfPack] = await Promise.all([
-      mode === 'ztf' ? Promise.resolve([]) : fetchNasaNeoScout(5),
-      mode === 'nasa' ? Promise.resolve({ candidates: [], regionsActive: 0 }) : fetchZtfMultiRegionAlerts(),
+      mode === 'ztf' ? Promise.resolve([]) : orWarn(fetchNasaNeoScout(5), []),
+      mode === 'nasa' ? Promise.resolve(noZtf) : orWarn(fetchZtfMultiRegionAlerts(), noZtf),
     ])
+    if (sourceWarnings.length === (mode === 'all' ? 2 : 1)) {
+      return res.status(502).json({ ok: false, error: sourceWarnings.join('; ') })
+    }
 
     const toEpochIso = (lastSeenUtc: string) => lastSeenUtc.replace(' UTC', ':00Z').replace(' ', 'T')
 
@@ -609,7 +634,12 @@ export default async function handler(req: any, res: any) {
       candidates,
     }
 
-    return res.status(200).json(payload)
+    if (req?.query?.format === 'csv') {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8')
+      res.setHeader('Content-Disposition', 'attachment; filename="skysieve-follow-up.csv"')
+      return res.status(200).send(toFollowUpCsv(payload))
+    }
+    return res.status(200).json({ ...payload, sourceWarnings })
   } catch (err) {
     return res.status(500).json({
       ok: false,
