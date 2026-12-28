@@ -15,7 +15,7 @@ export const config = {
 // Time budget of the live sweep (the function may run up to maxDuration = 60 s).
 const SWEEP_TOTAL_MS = 55000
 const CROSSMATCH_ITEM_WORST_CASE_MS = 16000
-const CROSSMATCH_TIMEOUT_MS = 9000
+const CROSSMATCH_TIMEOUT_MS = 14000
 const CROSSMATCH_GAIA_TIMEOUT_MS = 15000
 const CROSSMATCH_SKYBOT_TIMEOUT_MS = 10000
 const CROSSMATCH_TOP_N = 10
@@ -509,7 +509,8 @@ function toFollowUpCsv(scan: ScanResponse): string {
       const answers = catalogs.map((q) => q.status)
       // A catalog that was not consulted says why, for example "not_run:timeout".
       const shown = catalogs.map((q) => (q.reason ? `${q.status}:${q.reason.replace(/[^\w-]/g, '_')}` : q.status))
-      const followUp = answers.every((status) => status === 'no_match') ? 'yes' : 'no'
+      // "pending": nothing matched so far, but some catalog still has to answer.
+      const followUp = answers.includes('match') ? 'no' : answers.every((status) => status === 'no_match') ? 'yes' : 'pending'
       return [scan.scannedAt, c.id, c.ra, c.dec, c.apparentMagnitude ?? '', c.detections, c.skeptic.heuristicScore, ...shown, followUp, c.evidence.explorerUrl].join(',')
     })
   return ['scanned_at,object,ra_deg,dec_deg,magnitude,detections,score,simbad,gaia,skybot,follow_up,url', ...rows].join('\n') + '\n'

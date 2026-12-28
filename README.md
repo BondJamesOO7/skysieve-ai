@@ -23,7 +23,7 @@
 
 ## Follow-up list and daily log
 
-`/api/scan?mode=ztf&format=csv` lists the ZTF alerts of the current sweep with the answer of SIMBAD, Gaia and SkyBoT for each. `follow_up` is `yes` only when all three were queried and returned no match; `not_run` or an error means the catalog was not consulted. A GitHub Actions job saves it once a day in `observations/`. **No match is not a discovery**: each object still needs independent follow-up.
+`/api/scan?mode=ztf&format=csv` lists the ZTF alerts of the current sweep with the answer of SIMBAD, Gaia and SkyBoT for each. `follow_up` is `yes` only when all three were queried and returned no match; `pending` means nothing matched but some catalog did not answer. `not_run` or an error means the catalog was not consulted. A GitHub Actions job saves it once a day in `observations/`. **No match is not a discovery**: each object still needs independent follow-up.
 
 ## License
 
