@@ -87,40 +87,57 @@ function parseHarvardSimbadAscii(text: string, ra: number, dec: number): { ok: b
   return matches.length > 0 || trimmed.includes('Number of objects : 0') ? { ok: true, matches } : { ok: false, matches: [] }
 }
 
-async function querySimbad(ra: number, dec: number, timeoutMs: number): Promise<CatalogQueryResult<SimbadMatch>> {
-  const nowUtc = new Date().toISOString(); const { idiaTapUrl, harvardWebUrl, harvardAsciiUrl } = buildSimbadUrls(ra, dec)
-  const attempts: QueryAttemptLog[] = []; let lastReason = 'network_error'
-  // The official CDS service first; the two mirrors are fallbacks. It answers in the same format as IDIA.
-  const cdsTapUrl = idiaTapUrl.replace('https://simbad.idia.ac.za/', 'https://simbad.cds.unistra.fr/')
-  for (const ep of [{ kind: 'idia' as const, url: cdsTapUrl }, { kind: 'idia' as const, url: idiaTapUrl }, { kind: 'harvard' as const, url: harvardAsciiUrl }]) {
-    try {
-      const res = await fetchWithTimeout(ep.url, timeoutMs)
-      if (res.ok) {
-        if (ep.kind === 'idia') {
-          const matches: SimbadMatch[] = parseTapRows((await res.json()) as TapJsonPayload).map((r) => {
-            const mRa = Number(r.ra); const mDec = Number(r.dec)
-            return { mainId: String(r.main_id ?? 'Unknown'), otype: String(r.otype ?? 'Unknown'), ra: Number.isFinite(mRa) ? mRa : ra, dec: Number.isFinite(mDec) ? mDec : dec, sepArcsec: Number.isFinite(mRa) && Number.isFinite(mDec) ? haversineArcsec(ra, dec, mRa, mDec) : 0 }
-          }).sort((a, b) => a.sepArcsec - b.sepArcsec)
-          attempts.push({ url: ep.url, httpStatus: res.status, detail: `200 OK (${matches.length} rows)` })
-          return { catalog: 'SIMBAD', status: matches.length > 0 ? 'match' : 'no_match', radiusArcsec: STAR_RADIUS_ARCSEC, queryUrl: ep.url, browserUrl: harvardWebUrl, queriedAtUtc: nowUtc, matchCount: matches.length, matches, rawSummary: matches.length > 0 ? matches.map((m) => `${m.mainId} [${m.otype}] (${m.sepArcsec}")`).join('; ') : '0 rows within 3.0" (IDIA TAP)', attempts }
-        }
-        const text = await res.text(); const parsed = parseHarvardSimbadAscii(text, ra, dec)
-        if (parsed.ok) {
-          attempts.push({ url: ep.url, httpStatus: res.status, detail: `200 OK (${parsed.matches.length})` })
-          return { catalog: 'SIMBAD', status: parsed.matches.length > 0 ? 'match' : 'no_match', radiusArcsec: STAR_RADIUS_ARCSEC, queryUrl: ep.url, browserUrl: harvardWebUrl, queriedAtUtc: nowUtc, matchCount: parsed.matches.length, matches: parsed.matches, rawSummary: parsed.matches.length > 0 ? parsed.matches.map((m) => `${m.mainId} [${m.otype}] (${m.sepArcsec}")`).join('; ') : '0 objects (Harvard CfA)', attempts }
-        }
-        attempts.push({ url: ep.url, httpStatus: res.status, detail: `Unparsed: ${cleanSnippet(text)}` }); lastReason = 'parse_error'; continue
-      }
-      const snip = cleanSnippet(await res.text().catch(() => ''))
-      lastReason = res.status === 429 || res.status === 503 ? `rate_limited_http_${res.status}` : `http_${res.status}`
-      attempts.push({ url: ep.url, httpStatus: res.status, detail: `HTTP ${res.status}${snip ? `: ${snip}` : ''}` })
-    } catch (err) {
-      const isAbort = err instanceof Error && err.name === 'AbortError'
-      lastReason = isAbort ? 'timeout' : 'network_error'
-      attempts.push({ url: ep.url, httpStatus: null, detail: isAbort ? `Timeout (${timeoutMs}ms)` : 'Network error' })
-    }
+/** One mirror: resolves with its matches, or throws the reason it could not answer. */
+async function askSimbadMirror(url: string, ra: number, dec: number, timeoutMs: number, attempts: QueryAttemptLog[]) {
+  let res: Response
+  try {
+    res = await fetchWithTimeout(url, timeoutMs)
+  } catch (err) {
+    const reason = err instanceof Error && err.name === 'AbortError' ? 'timeout' : 'network_error'
+    attempts.push({ url, httpStatus: null, detail: reason })
+    throw new Error(reason)
   }
-  return { catalog: 'SIMBAD', status: 'not_run', reason: lastReason, radiusArcsec: STAR_RADIUS_ARCSEC, queryUrl: idiaTapUrl, browserUrl: harvardWebUrl, queriedAtUtc: nowUtc, matchCount: 0, matches: [], rawSummary: attempts.map((a) => a.detail).join(' | '), attempts }
+  if (!res.ok) {
+    const reason = res.status === 429 || res.status === 503 ? `rate_limited_http_${res.status}` : `http_${res.status}`
+    attempts.push({ url, httpStatus: res.status, detail: reason })
+    throw new Error(reason)
+  }
+  let body: TapJsonPayload
+  try {
+    body = (await res.json()) as TapJsonPayload
+  } catch {
+    attempts.push({ url, httpStatus: res.status, detail: 'parse_error' })
+    throw new Error('parse_error')
+  }
+  if (!Array.isArray(body?.data)) {
+    attempts.push({ url, httpStatus: res.status, detail: 'parse_error' })
+    throw new Error('parse_error')
+  }
+  const matches: SimbadMatch[] = parseTapRows(body).map((r) => {
+    const mRa = Number(r.ra); const mDec = Number(r.dec)
+    const known = Number.isFinite(mRa) && Number.isFinite(mDec)
+    return { mainId: String(r.main_id ?? 'Unknown'), otype: String(r.otype ?? 'Unknown'), ra: known ? mRa : ra, dec: known ? mDec : dec, sepArcsec: known ? haversineArcsec(ra, dec, mRa, mDec) : 0 }
+  }).sort((a, b) => a.sepArcsec - b.sepArcsec)
+  attempts.push({ url, httpStatus: res.status, detail: `200 OK (${matches.length} rows)` })
+  return { url, matches }
+}
+
+/**
+ * The CDS site is offline after a security incident (status page of 2026-12-07), so its two official mirrors are
+ * asked at the same time and the first good answer wins. A mirror can hold older data than CDS.
+ */
+async function querySimbad(ra: number, dec: number, timeoutMs: number): Promise<CatalogQueryResult<SimbadMatch>> {
+  const nowUtc = new Date().toISOString(); const { idiaTapUrl, harvardWebUrl } = buildSimbadUrls(ra, dec)
+  const cfaTapUrl = idiaTapUrl.replace('https://simbad.idia.ac.za/', 'https://simbad.cfa.harvard.edu/')
+  const attempts: QueryAttemptLog[] = []
+  try {
+    const { url, matches } = await Promise.any([idiaTapUrl, cfaTapUrl].map((u) => askSimbadMirror(u, ra, dec, timeoutMs, attempts)))
+    return { catalog: 'SIMBAD', status: matches.length > 0 ? 'match' : 'no_match', radiusArcsec: STAR_RADIUS_ARCSEC, queryUrl: url, browserUrl: harvardWebUrl, queriedAtUtc: nowUtc, matchCount: matches.length, matches, rawSummary: matches.length > 0 ? matches.map((m) => `${m.mainId} [${m.otype}] (${m.sepArcsec}\")`).join('; ') : '0 rows within 3.0\" (SIMBAD mirror)', attempts }
+  } catch (err) {
+    const errors = err instanceof AggregateError ? (err.errors as Error[]) : []
+    const reason = errors.find((e) => e.message.startsWith('rate_limited'))?.message ?? errors.map((e) => e.message).join('+') ?? 'network_error'
+    return { catalog: 'SIMBAD', status: 'not_run', reason: reason || 'network_error', radiusArcsec: STAR_RADIUS_ARCSEC, queryUrl: idiaTapUrl, browserUrl: harvardWebUrl, queriedAtUtc: nowUtc, matchCount: 0, matches: [], rawSummary: attempts.map((a) => a.detail).join(' | '), attempts }
+  }
 }
 
 interface GaiaOutcome { ok: boolean; reason?: string; mirrorName: string; queryUrl: string; attempt: QueryAttemptLog; matches: GaiaMatch[] }
