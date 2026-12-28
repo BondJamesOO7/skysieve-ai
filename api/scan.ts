@@ -498,14 +498,18 @@ function computeSkySpread(candidates: SkyCandidate[], regionsQueried: number) {
 }
 
 /**
- * ZTF alerts for which SIMBAD, Gaia and SkyBoT were all asked and none returned a match.
- * A list for follow-up, not a list of discoveries.
+ * Every ZTF alert of the sweep with what each catalog answered, so an empty result can be told apart from a
+ * catalog that did not answer. follow_up is "yes" only when all three were asked and none matched: not a discovery.
  */
 function toFollowUpCsv(scan: ScanResponse): string {
   const rows = scan.candidates
-    .filter((c) => c.archive === 'ZTF / ALeRCE' && [c.crossMatch.simbad, c.crossMatch.gaia, c.crossMatch.skybot].every((q) => q.status === 'no_match'))
-    .map((c) => [scan.scannedAt, c.id, c.ra, c.dec, c.apparentMagnitude ?? '', c.detections, c.skeptic.heuristicScore, c.evidence.explorerUrl].join(','))
-  return ['scanned_at,object,ra_deg,dec_deg,magnitude,detections,score,url', ...rows].join('\n') + '\n'
+    .filter((c) => c.archive === 'ZTF / ALeRCE')
+    .map((c) => {
+      const answers = [c.crossMatch.simbad.status, c.crossMatch.gaia.status, c.crossMatch.skybot.status]
+      const followUp = answers.every((status) => status === 'no_match') ? 'yes' : 'no'
+      return [scan.scannedAt, c.id, c.ra, c.dec, c.apparentMagnitude ?? '', c.detections, c.skeptic.heuristicScore, ...answers, followUp, c.evidence.explorerUrl].join(',')
+    })
+  return ['scanned_at,object,ra_deg,dec_deg,magnitude,detections,score,simbad,gaia,skybot,follow_up,url', ...rows].join('\n') + '\n'
 }
 
 export default async function handler(req: any, res: any) {
