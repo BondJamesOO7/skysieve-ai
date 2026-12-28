@@ -1,9 +1,9 @@
 scanned_at,object,ra_deg,dec_deg,magnitude,detections,score,simbad,gaia,skybot,follow_up,url
-2026-12-28T12:49:57.771Z,ZTF26acpfykd,124.68207,20.64348,16.501,1,72,not_run:timeout,no_match,no_match,no,https://alerce.online/object/ZTF26acpfykd
-2026-12-28T12:49:57.771Z,ZTF26acpfyky,124.57307,19.25794,18.892,1,72,not_run:timeout,no_match,no_match,no,https://alerce.online/object/ZTF26acpfyky
-2026-12-28T12:49:57.771Z,ZTF20aarytbf,130.64317,27.22225,17.612,269,64,not_run:batch_time_budget_exceeded,not_run:batch_time_budget_exceeded,not_run:batch_time_budget_exceeded,no,https://alerce.online/object/ZTF20aarytbf
-2026-12-28T12:49:57.771Z,ZTF22aajeipi,229.24726,9.42603,19.915,29,60,not_run:timeout,match,no_match,no,https://alerce.online/object/ZTF22aajeipi
-2026-12-28T12:49:57.771Z,ZTF26acjqfwd,230.54354,8.03908,18.644,16,60,not_run:timeout,match,no_match,no,https://alerce.online/object/ZTF26acjqfwd
-2026-12-28T12:49:57.771Z,ZTF21acdowtu,231.26227,11.12891,18.371,868,60,not_run:timeout,match,no_match,no,https://alerce.online/object/ZTF21acdowtu
-2026-12-28T12:49:57.771Z,ZTF18abwcjbg,128.46978,27.28003,15.988,217,52,not_run:timeout,match,no_match,no,https://alerce.online/object/ZTF18abwcjbg
-2026-12-28T12:49:57.771Z,ZTF19aabyafl,132.31643,28.21558,15.59,50,44,not_run:batch_time_budget_exceeded,not_run:batch_time_budget_exceeded,not_run:batch_time_budget_exceeded,no,https://alerce.online/object/ZTF19aabyafl
+2026-12-28T13:04:11.964Z,ZTF22aajeipi,229.24726,9.42603,19.915,29,74,not_run:timeout_timeout,not_run:network_error,no_match,no,https://alerce.online/object/ZTF22aajeipi
+2026-12-28T13:04:11.964Z,ZTF26acpfzrh,129.38124,36.48669,18.682,1,72,not_run:timeout_timeout,not_run:http_503,no_match,no,https://alerce.online/object/ZTF26acpfzrh
+2026-12-28T13:04:11.964Z,ZTF26acpfzri,129.64519,36.59339,18.961,1,72,not_run:timeout_timeout,not_run:timeout,no_match,no,https://alerce.online/object/ZTF26acpfzri
+2026-12-28T13:04:11.964Z,ZTF17aacsocn,124.90572,32.37327,18.1,390,68,not_run:timeout_timeout,not_run:http_503,no_match,no,https://alerce.online/object/ZTF17aacsocn
+2026-12-28T13:04:11.964Z,ZTF18aaejqdr,124.90038,35.52479,19.288,313,60,not_run:timeout_timeout,match,no_match,no,https://alerce.online/object/ZTF18aaejqdr
+2026-12-28T13:04:11.964Z,ZTF26acjqfwd,230.54354,8.03908,18.644,16,60,not_run:timeout_timeout,match,no_match,no,https://alerce.online/object/ZTF26acjqfwd
+2026-12-28T13:04:11.964Z,ZTF21acdowtu,231.26227,11.12891,18.371,868,60,not_run:timeout_timeout,match,no_match,no,https://alerce.online/object/ZTF21acdowtu
+2026-12-28T13:04:11.964Z,ZTF17aadevnh,126.32025,31.11139,17.152,239,54,not_run:timeout_timeout,match,no_match,no,https://alerce.online/object/ZTF17aadevnh
