@@ -1,1 +1,9 @@
-scanned_at,object,ra_deg,dec_deg,magnitude,detections,score,url
+scanned_at,object,ra_deg,dec_deg,magnitude,detections,score,simbad,gaia,skybot,follow_up,url
+2026-12-28T01:59:25.367Z,ZTF22abghpzu,131.2164,28.43551,19.064,535,74,not_run,not_run,no_match,no,https://alerce.online/object/ZTF22abghpzu
+2026-12-28T01:59:25.367Z,ZTF22aajeipi,229.24726,9.42603,19.915,29,74,not_run,not_run,no_match,no,https://alerce.online/object/ZTF22aajeipi
+2026-12-28T01:59:25.367Z,ZTF18aaeiinx,130.31629,27.72753,19.074,259,74,not_run,not_run,not_run,no,https://alerce.online/object/ZTF18aaeiinx
+2026-12-28T01:59:25.367Z,ZTF21acdowtu,231.26227,11.12891,18.371,868,74,not_run,not_run,no_match,no,https://alerce.online/object/ZTF21acdowtu
+2026-12-28T01:59:25.367Z,ZTF26acpbodn,192.69927,-20.01624,18.086,1,72,not_run,no_match,no_match,no,https://alerce.online/object/ZTF26acpbodn
+2026-12-28T01:59:25.367Z,ZTF18aaejefc,131.72967,26.83611,17.068,160,70,not_run,not_run,not_run,no,https://alerce.online/object/ZTF18aaejefc
+2026-12-28T01:59:25.367Z,ZTF26acjqfwd,230.54354,8.03908,18.644,16,60,not_run,match,no_match,no,https://alerce.online/object/ZTF26acjqfwd
+2026-12-28T01:59:25.367Z,ZTF25aaihwrc,194.36062,-13.93224,16.905,1,45,not_run,not_run,not_run,no,https://alerce.online/object/ZTF25aaihwrc
