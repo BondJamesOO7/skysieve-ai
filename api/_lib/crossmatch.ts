@@ -90,7 +90,9 @@ function parseHarvardSimbadAscii(text: string, ra: number, dec: number): { ok: b
 async function querySimbad(ra: number, dec: number, timeoutMs: number): Promise<CatalogQueryResult<SimbadMatch>> {
   const nowUtc = new Date().toISOString(); const { idiaTapUrl, harvardWebUrl, harvardAsciiUrl } = buildSimbadUrls(ra, dec)
   const attempts: QueryAttemptLog[] = []; let lastReason = 'network_error'
-  for (const ep of [{ kind: 'idia' as const, url: idiaTapUrl }, { kind: 'harvard' as const, url: harvardAsciiUrl }]) {
+  // The official CDS service first; the two mirrors are fallbacks. It answers in the same format as IDIA.
+  const cdsTapUrl = idiaTapUrl.replace('https://simbad.idia.ac.za/', 'https://simbad.cds.unistra.fr/')
+  for (const ep of [{ kind: 'idia' as const, url: cdsTapUrl }, { kind: 'idia' as const, url: idiaTapUrl }, { kind: 'harvard' as const, url: harvardAsciiUrl }]) {
     try {
       const res = await fetchWithTimeout(ep.url, timeoutMs)
       if (res.ok) {

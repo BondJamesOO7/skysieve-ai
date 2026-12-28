@@ -505,9 +505,12 @@ function toFollowUpCsv(scan: ScanResponse): string {
   const rows = scan.candidates
     .filter((c) => c.archive === 'ZTF / ALeRCE')
     .map((c) => {
-      const answers = [c.crossMatch.simbad.status, c.crossMatch.gaia.status, c.crossMatch.skybot.status]
+      const catalogs = [c.crossMatch.simbad, c.crossMatch.gaia, c.crossMatch.skybot]
+      const answers = catalogs.map((q) => q.status)
+      // A catalog that was not consulted says why, for example "not_run:timeout".
+      const shown = catalogs.map((q) => (q.reason ? `${q.status}:${q.reason.replace(/[^\w-]/g, '_')}` : q.status))
       const followUp = answers.every((status) => status === 'no_match') ? 'yes' : 'no'
-      return [scan.scannedAt, c.id, c.ra, c.dec, c.apparentMagnitude ?? '', c.detections, c.skeptic.heuristicScore, ...answers, followUp, c.evidence.explorerUrl].join(',')
+      return [scan.scannedAt, c.id, c.ra, c.dec, c.apparentMagnitude ?? '', c.detections, c.skeptic.heuristicScore, ...shown, followUp, c.evidence.explorerUrl].join(',')
     })
   return ['scanned_at,object,ra_deg,dec_deg,magnitude,detections,score,simbad,gaia,skybot,follow_up,url', ...rows].join('\n') + '\n'
 }
